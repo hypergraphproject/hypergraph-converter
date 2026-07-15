@@ -1,715 +1,67 @@
-/* @jsxRuntime classic */
-/* @jsx React.createElement */
-import React, { useState, useCallback, useMemo, useRef, useEffect, Component } from "react";
+import { useState, useCallback, useMemo, useRef, useEffect } from "react";
+import { T, inputSt } from "./theme.js";
+import ErrorBoundary from "./components/ErrorBoundary.jsx";
+import BarChart from "./components/BarChart.jsx";
+import Viz from "./components/Viz.jsx";
+import { Pill, StatCard, MappingBox } from "./components/ui.jsx";
+import { useUpload, useMultiUpload } from "./hooks/useFileUpload.js";
+import { normalizeHyperedges, autoDetect, parseInputFormat } from "./utils/parsers.js";
+import { parseBatchUpdates, applyBatchUpdates } from "./utils/batchUpdates.js";
+import {
+  buildH2V, buildV2H, buildH2H, buildV2V, buildCSR,
+  expH2V, expV2H, expH2H, expIncidence, expBipartite, expClique, expMatrix, expCSRCsv, expCanonicalJSON,
+  computeStats, countTriads, validateHes,
+} from "./utils/mappings.js";
+import {
+  buildAiPrompt, DEFAULT_CUSTOM_PARSER, runCustomParser,
+  buildBatchCustomParserTemplate, normalizeCustomParserOutput,
+} from "./utils/customParser.js";
+import AlgorithmsPanel from "./components/AlgorithmsPanel.jsx";
+import { useAlgorithms } from "./hooks/useAlgorithms.js";
+import AgentChatPanel from "./components/AgentChatPanel.jsx";
+import {
+  analyzeUploadBatch,
+  detectUploadedFiles,
+  findSuspiciousOutputWarnings,
+  getFormatDetails,
+  readUploadedTextFiles,
+} from "./agent/fileDetection.js";
+import {
+  defaultBaseUrlForProvider,
+  listLocalModels,
+  testLocalModelConnection,
+} from "./agent/localModelClient.js";
+import {
+  RECOMMENDED_OLLAMA_MODEL, LOCAL_MODEL_DISABLED_MESSAGE,
+  isEmptyOrPlaceholderModel, loadLocalModelConfig, saveLocalModelConfig,
+} from "./agent/localModelSettings.js";
+import { buildLocalModelRequest, buildSafeModelPreview } from "./agent/modelPromptBuilder.js";
+import { generateValidatedModelResponse, rawResponsePreview } from "./agent/modelReliability.js";
+import { validateParserBatchBinding } from "./agent/parserBinding.js";
+import { buildParserTrainingExample, downloadParserTrainingExample } from "./agent/trainingExampleBuilder.js";
+import { generateParserFromMappingSpec } from "./agent/mappingSpecParserGenerator.js";
+import { compareWithExpectedOutput, parseExpectedOutputText } from "./agent/expectedOutputComparison.js";
+import { buildMappingFineTuneExample, downloadMappingArtifact } from "./agent/mappingSpecTrainingBuilder.js";
+import { buildDeterministicPreMapping } from "./agent/deterministicPreMapping.js";
+import { autoRepairMappingSpec } from "./agent/mappingSpecAutoRepair.js";
+import { validateMappingWithSeverity } from "./agent/mappingSpecValidationSeverity.js";
 
-// ── Error Boundary ─────────────────────────────────────────────────────────────
-class ErrorBoundary extends Component {
-  constructor(props) { super(props); this.state = { error: null }; }
-  static getDerivedStateFromError(e) { return { error: e }; }
-  render() {
-    if (this.state.error) return (
-      <div style={{ padding: 48, fontFamily: "monospace", color: "#C0152F", background: "#FFF1F2", minHeight: "100vh" }}>
-        <div style={{ fontSize: 20, fontWeight: 700, marginBottom: 16 }}>Runtime Error</div>
-        <pre style={{ fontSize: 13, whiteSpace: "pre-wrap" }}>{String(this.state.error)}</pre>
-        <button onClick={() => this.setState({ error: null })} style={{ marginTop: 24, padding: "10px 20px", borderRadius: 8, cursor: "pointer" }}>Retry</button>
-      </div>
-    );
-    return this.props.children;
-  }
-}
-
-// ── Design tokens ──────────────────────────────────────────────────────────────
-const T = {
-  bg: "#F4F5FB", surface: "#FFFFFF", card: "#EDEEF7", border: "#D8DAF0",
-  accent: "#4F3EE8", accentLt: "#EAE8FF",
-  teal: "#0882A8", tealLt: "#E0F4FB",
-  amber: "#C96B00", amberLt: "#FEF3E2",
-  rose: "#C81234", roseLt: "#FFF1F2",
-  green: "#067A52", greenLt: "#E6F9F2",
-  purple: "#6D28D9", purpleLt: "#EDE9FE",
-  text: "#16161A", textDim: "#4A4A5A", textFaint: "#9898B0",
-};
-const PALETTE = ["#4F3EE8", "#0882A8", "#C96B00", "#C81234", "#067A52", "#6D28D9", "#9D174D", "#B45309", "#075985", "#3F6212", "#7C3AED", "#0F766E", "#B91C1C", "#0369A1", "#15803D"];
-
-// ── Core helpers ───────────────────────────────────────────────────────────────
-function tok(s) { const n = Number(s); return (String(s).trim() !== "" && !isNaN(n)) ? n : String(s).trim(); }
-function vcmp(a, b) { if (typeof a === typeof b) return a < b ? -1 : a > b ? 1 : 0; return typeof a === "number" ? -1 : 1; }
-function cleanToken(s) { return String(s ?? "").trim().replace(/^["']|["']$/g, ""); }
-function uniquePreserve(arr) { const seen = new Set(), out = []; for (const v of arr ?? []) { const c = cleanToken(v); if (c && !seen.has(c)) { seen.add(c); out.push(c); } } return out; }
-
-// extractMeta handles BOTH "@time=X" AND "[t=X]" / "[time=X]" bracket syntax
-function extractMeta(line) {
-  const meta = {};
-  // bracket syntax: [t=20] [time=20] [weight=2]
-  const bracketMatches = [...line.matchAll(/\[(?:time|t|weight|label)\s*=\s*([^\]]+)\]/gi)];
-  for (const m of bracketMatches) {
-    const fullKey = m[0].match(/\[(time|t|weight|label)/i)?.[1].toLowerCase() ?? "";
-    const key = fullKey === "t" ? "time" : fullKey;
-    if (key) meta[key] = cleanToken(m[1]);
-  }
-  // @-prefix syntax: @time=X @weight=X
-  const atMatches = [...line.matchAll(/@(time|t|weight|label)\s*=\s*([^\s\]]+)/gi)];
-  for (const m of atMatches) {
-    const key = m[1].toLowerCase() === "t" ? "time" : m[1].toLowerCase();
-    meta[key] = cleanToken(m[2]);
-  }
-  // Strip both syntaxes from line
-  const cleaned = line
-    .replace(/\[(?:time|t|weight|label)\s*=\s*[^\]]+\]/gi, "")
-    .replace(/@(?:time|t|weight|label)\s*=\s*\S+/gi, "")
-    .trim();
-  return { line: cleaned, meta };
-}
-
-function normalizeHyperedges(raw) {
-  const warnings = []; const usedIds = new Set(); const out = [];
-  for (const [i, h] of (raw ?? []).entries()) {
-    let id = cleanToken(h.id ?? h.hid ?? `h${i + 1}`) || `h${i + 1}`;
-    if (usedIds.has(id)) { let s = 2; while (usedIds.has(`${id}_${s}`)) s++; const old = id; id = `${old}_${s}`; warnings.push(`Duplicate id "${old}" → "${id}"`); }
-    usedIds.add(id);
-    const verts = uniquePreserve(h.vertices ?? h.nodes ?? h.members ?? []);
-    if (verts.length === 0) warnings.push(`Hyperedge "${id}" has no vertices.`);
-    const w = Number(h.weight ?? 1);
-    out.push({ id, vertices: verts, time: h.time ?? h.timestamp ?? null, weight: Number.isFinite(w) ? w : 1 });
-  }
-  return { hyperedges: out, warnings };
-}
-
-// ── Parsers ────────────────────────────────────────────────────────────────────
-function parseCornell(nv, sv, tv) {
-  const nvA = nv.trim().split(/\s+/).map(Number), svA = sv.trim().split(/\s+/).map(tok);
-  const tvA = tv ? tv.trim().split(/\s+/).map(Number) : null;
-  let off = 0;
-  return nvA.map((size, i) => { const he = { id: "h" + i, vertices: svA.slice(off, off + size), time: tvA ? tvA[i] : null, weight: 1 }; off += size; return he; });
-}
-function parseSimple(t) {
-  return t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#")).map((l, i) => {
-    const { line: cl, meta } = extractMeta(l);
-    const ci = cl.indexOf(":");
-    if (ci === -1) throw new Error("Line " + (i + 1) + ": missing colon");
-    const id = cleanToken(cl.slice(0, ci)) || "h" + i;
-    const vertices = cl.slice(ci + 1).trim().split(/[\s,]+/).map(tok).filter(v => v !== "");
-    return { id, vertices, time: meta.time != null ? meta.time : null, weight: Number(meta.weight ?? 1) };
-  });
-}
-function parseCSVFmt(t) {
-  return t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#"))
-    .map((l, i) => ({ id: "h" + i, vertices: l.trim().split(/[\s,]+/).map(tok).filter(v => v !== ""), time: null, weight: 1 }));
-}
-function parseEdgeList(t) {
-  return t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#"))
-    .map((l, i) => { const p = l.trim().split(/\s+/).map(tok); return { id: "h" + i, vertices: p.slice(0, 2), time: null, weight: 1 }; });
-}
-function parseJSON(t) {
-  const d = JSON.parse(t);
-  const arr = Array.isArray(d) ? d : (d.canonicalHyperedges ?? d.hyperedges ?? null);
-  if (!arr) throw new Error("JSON must be an array or object with canonicalHyperedges/hyperedges.");
-  return arr.map((x, i) => ({ id: cleanToken(x.id ?? x.hid ?? "h" + i) || "h" + i, vertices: x.vertices || x.nodes || x.members || [], time: x.time ?? x.timestamp ?? null, weight: Number(x.weight ?? 1) }));
-}
-function parseIncidence(t) {
-  const lines = t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#"));
-  const map = new Map();
-  lines.forEach(l => {
-    const cells = l.split(",").map(s => s.trim());
-    const hid = cleanToken(cells[0]), vid = cleanToken(cells[1]);
-    if (!hid || !vid) return;
-    if (!map.has(hid)) map.set(hid, { id: hid, vertices: [], time: cells[2] || null, weight: Number(cells[3] ?? 1) });
-    map.get(hid).vertices.push(tok(vid));
-  });
-  return [...map.values()];
-}
-function parseV2HText(t) {
-  const m = {};
-  t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#")).forEach(l => {
-    const ci = l.indexOf(":"); if (ci === -1) return;
-    const vid = tok(cleanToken(l.slice(0, ci).trim().replace(/^v/, "")));
-    l.slice(ci + 1).trim().split(/[\s,]+/).map(s => cleanToken(s.replace(/^h/, ""))).filter(n => n !== "")
-      .forEach(hid => { if (!m[hid]) m[hid] = new Set(); m[hid].add(vid); });
-  });
-  return Object.entries(m).sort((a, b) => { const an = Number(a[0]), bn = Number(b[0]); return isNaN(an) || isNaN(bn) ? a[0] < b[0] ? -1 : 1 : an - bn; })
-    .map(([hid, vs]) => ({ id: "h" + hid, vertices: [...vs].sort(vcmp), time: null, weight: 1 }));
-}
-function parseH2HText(t) {
-  const hv = {};
-  t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#")).forEach(l => {
-    const ci = l.indexOf(":"); if (ci === -1) return;
-    const hid = cleanToken(l.slice(0, ci).trim().replace(/^h/, ""));
-    if (!hv[hid]) hv[hid] = new Set();
-    [...l.matchAll(/h?(\S+?)\[shared:\s*([^\]]+)\]/g)].forEach(m => {
-      const nid = cleanToken(m[1].replace(/^h/, ""));
-      m[2].split(/[\s,]+/).map(s => tok(cleanToken(s))).filter(v => v !== "").forEach(v => {
-        hv[hid].add(v); if (!hv[nid]) hv[nid] = new Set(); hv[nid].add(v);
-      });
-    });
-  });
-  if (Object.keys(hv).length === 0) throw new Error("Cannot parse h2h format.");
-  return Object.entries(hv).sort((a, b) => { const an = Number(a[0]), bn = Number(b[0]); return isNaN(an) || isNaN(bn) ? a[0] < b[0] ? -1 : 1 : an - bn; })
-    .map(([hid, vs]) => ({ id: "h" + hid, vertices: [...vs].sort(vcmp), time: null, weight: 1 }));
-}
-function parseCSRJson(t) {
-  let data; try { data = JSON.parse(t); } catch (e) { throw new Error("CSR JSON parse failed: " + e.message); }
-  const csr = data.h2vCSR ?? data.csr ?? data;
-  const vertexIds = data.vertexIds ?? csr.vertexIds;
-  const hyperedgeIds = data.hyperedgeIds ?? csr.hyperedgeIds;
-  const offsets = (csr.offsets ?? csr.rowOffsets ?? data.rowOffsets ?? []).map(Number);
-  const indices = (csr.indices ?? csr.columnIndices ?? data.columnIndices ?? []).map(Number);
-  if (!vertexIds || !hyperedgeIds) throw new Error("CSR JSON missing vertexIds or hyperedgeIds.");
-  return hyperedgeIds.map((hid, row) => ({
-    id: String(hid), vertices: indices.slice(offsets[row], offsets[row + 1]).map(idx => String(vertexIds[idx])),
-    time: data.hyperedgeTimes?.[row] ?? null, weight: Number(data.hyperedgeWeights?.[row] ?? 1)
-  }));
-}
-function parseCSRCsv(t) {
-  const data = {};
-  t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#")).forEach(l => {
-    const cells = l.split(",").map(s => s.trim()); data[cells[0]] = cells.slice(1);
-  });
-  const vIds = data.vertexIds; const hIds = data.hyperedgeIds;
-  const offs = (data.rowOffsets ?? data.offsets ?? data.columnPointers ?? []).map(Number);
-  const idxs = (data.columnIndices ?? data.rowIndices ?? data.indices ?? []).map(Number);
-  if (!vIds || !hIds) throw new Error("CSR/CSC CSV missing vertexIds or hyperedgeIds.");
-  return hIds.map((hid, i) => ({ id: String(hid), vertices: idxs.slice(offs[i], offs[i + 1]).map(idx => String(vIds[idx])), time: data.hyperedgeTimes?.[i] ?? null, weight: 1 }));
-}
-function parseAdjList(t) {
-  const hes = [];
-  t.trim().split("\n").filter(l => l.trim() && !l.startsWith("#")).forEach(l => {
-    const p = l.replace(":", "").trim().split(/[\s,]+/).map(tok).filter(v => v !== "");
-    const src = p[0]; p.slice(1).forEach(dst => { hes.push({ id: "h" + hes.length, vertices: [src, dst], time: null, weight: 1 }); });
-  });
-  return hes;
-}
-function parseFreeform(t) {
-  const sentences = t.split(/[.!?]+/).map(s => s.trim()).filter(Boolean);
-  return sentences.map((s, i) => {
-    const verts = [...new Set(s.match(/\b[A-Z][a-zA-Z]*\b|\b\d+\b/g) ?? [])].filter(v => v.length > 1);
-    return { id: "h" + i, vertices: verts.length ? verts : s.split(/\s+/).slice(0, 3), time: null, weight: 1 };
-  }).filter(h => h.vertices.length > 0);
-}
-
-// ── Batch Updates (full command set) ──────────────────────────────────────────
-function parseBatchUpdates(text) {
-  const updates = [];
-  const lines = String(text || "").split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith("#"));
-  for (const line of lines) {
-    const tryCmd = (prefix, op, handler) => {
-      if (!line.startsWith(prefix)) return false;
-      const body = line.slice(prefix.length).trim();
-      handler(body, op);
-      return true;
-    };
-    if (tryCmd("ADD_HYPEREDGE ", "ADD_HYPEREDGE", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      updates.push({ op: "ADD_HYPEREDGE", id: body.slice(0, ci).trim(), vertices: body.slice(ci + 1).split(",").map(v => v.trim()).filter(Boolean) });
-    })) continue;
-    if (tryCmd("REMOVE_HYPEREDGE ", "REMOVE_HYPEREDGE", (body) => { updates.push({ op: "REMOVE_HYPEREDGE", id: body.trim() }); })) continue;
-    if (tryCmd("ADD_VERTEX ", "ADD_VERTEX", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      updates.push({ op: "ADD_VERTEX", id: body.slice(0, ci).trim(), vertex: body.slice(ci + 1).trim() });
-    })) continue;
-    if (tryCmd("REMOVE_VERTEX ", "REMOVE_VERTEX", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      updates.push({ op: "REMOVE_VERTEX", id: body.slice(0, ci).trim(), vertex: body.slice(ci + 1).trim() });
-    })) continue;
-    if (tryCmd("UPDATE_WEIGHT ", "UPDATE_WEIGHT", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      updates.push({ op: "UPDATE_WEIGHT", id: body.slice(0, ci).trim(), weight: Number(body.slice(ci + 1).trim()) });
-    })) continue;
-    if (tryCmd("UPDATE_TIME ", "UPDATE_TIME", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      updates.push({ op: "UPDATE_TIME", id: body.slice(0, ci).trim(), time: body.slice(ci + 1).trim() });
-    })) continue;
-    if (tryCmd("SET_ATTR ", "SET_ATTR", (body) => {
-      const ci = body.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); return; }
-      const attr = body.slice(ci + 1).trim(); const ei = attr.indexOf("=");
-      if (ei === -1) { updates.push({ op: "UNKNOWN", warning: "Missing = in SET_ATTR: " + line }); return; }
-      updates.push({ op: "SET_ATTR", id: body.slice(0, ci).trim(), key: attr.slice(0, ei).trim(), value: attr.slice(ei + 1).trim() });
-    })) continue;
-    // Legacy: ADD / UPDATE / DELETE
-    const upper = line.toUpperCase();
-    if (upper.startsWith("DELETE ")) { updates.push({ op: "REMOVE_HYPEREDGE", id: line.slice(7).trim() }); continue; }
-    if (upper.startsWith("ADD ") || upper.startsWith("UPDATE ")) {
-      const rest = line.slice(upper.startsWith("ADD") ? 4 : 7);
-      const { line: cl, meta } = extractMeta(rest);
-      const ci = cl.indexOf(":"); if (ci === -1) { updates.push({ op: "UNKNOWN", warning: "Missing colon: " + line }); continue; }
-      const id = cleanToken(cl.slice(0, ci));
-      const vertices = cl.slice(ci + 1).trim().split(/[\s,]+/).map(tok).filter(v => v !== "");
-      updates.push({ op: upper.startsWith("UPDATE") ? "_UPDATE_REPLACE" : "ADD_HYPEREDGE", id, vertices, time: meta.time ?? null, weight: Number(meta.weight ?? 1) });
-      continue;
-    }
-    updates.push({ op: "UNKNOWN", warning: "Unknown command: " + line });
-  }
-  return updates;
-}
-
-function applyBatchUpdates(baseHyperedges, updates) {
-  const warnings = [];
-  const map = new Map(baseHyperedges.map(h => [h.id, { ...h, vertices: [...h.vertices] }]));
-  for (const u of updates) {
-    if (u.op === "UNKNOWN") { warnings.push(u.warning); continue; }
-    if (u.op === "ADD_HYPEREDGE") { map.set(u.id, { id: u.id, vertices: [...new Set(u.vertices)], time: u.time ?? null, weight: u.weight ?? 1 }); continue; }
-    if (u.op === "_UPDATE_REPLACE") { map.set(u.id, { id: u.id, vertices: u.vertices, time: u.time ?? null, weight: u.weight ?? 1 }); continue; }
-    if (u.op === "REMOVE_HYPEREDGE") { if (!map.has(u.id)) { warnings.push(`Cannot remove missing hyperedge "${u.id}".`); continue; } map.delete(u.id); continue; }
-    if (u.op === "ADD_VERTEX") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot add vertex to missing "${u.id}".`); continue; } h.vertices = [...new Set([...h.vertices, u.vertex])]; continue; }
-    if (u.op === "REMOVE_VERTEX") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot remove vertex from missing "${u.id}".`); continue; } h.vertices = h.vertices.filter(v => String(v) !== String(u.vertex)); if (!h.vertices.length) { warnings.push(`"${u.id}" became empty and was removed.`); map.delete(u.id); } continue; }
-    if (u.op === "UPDATE_WEIGHT") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot update weight on missing "${u.id}".`); continue; } h.weight = u.weight; continue; }
-    if (u.op === "UPDATE_TIME") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot update time on missing "${u.id}".`); continue; } h.time = u.time; continue; }
-    if (u.op === "SET_ATTR") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot set attr on missing "${u.id}".`); continue; } h.attributes = { ...(h.attributes || {}), [u.key]: u.value }; continue; }
-  }
-  return { hyperedges: [...map.values()], warnings };
-}
-
-// Auto-detect
-function autoDetect(text) {
-  const t = text.trim();
-  if (t.startsWith("{") || t.startsWith("[")) return "json";
-  const lines = t.split("\n").filter(l => l.trim() && !l.startsWith("#"));
-  if (!lines.length) return "simple";
-  const l0 = lines[0];
-  if (l0.includes(",") && (l0.toLowerCase().startsWith("vertexids") || l0.toLowerCase().startsWith("hyperedgeids"))) return "csr_csv";
-  const cells = l0.split(",");
-  if (cells.length >= 2 && !l0.includes(":")) return "incidence";
-  if (l0.includes(":") && l0.match(/h\d+\[shared:/i)) return "h2h";
-  if (l0.includes(":")) { const lhs = l0.slice(0, l0.indexOf(":")).trim(); if (lhs.match(/^v\S+$/i)) return "v2h"; }
-  if (l0.includes(":") && !l0.match(/^v\S+:/i)) return "simple";
-  if (l0.split(/\s+/).length === 2) return "edgelist";
-  return "csv";
-}
-
-// ── Mapping builders ───────────────────────────────────────────────────────────
-const buildH2V = hes => hes.map(h => ({ hid: h.id, vertices: [...h.vertices], time: h.time, weight: h.weight }));
-function buildV2H(hes) {
-  const m = {}; hes.forEach(h => h.vertices.forEach(v => { const k = String(v); if (!m[k]) m[k] = []; m[k].push(h.id); }));
-  return Object.entries(m).sort((a, b) => { const an = Number(a[0]), bn = Number(b[0]); return (!isNaN(an) && !isNaN(bn)) ? an - bn : a[0] < b[0] ? -1 : 1; }).map(([v, hs]) => ({ vid: tok(v), hyperedges: hs }));
-}
-function buildH2H(hes) {
-  const v2h = {}; hes.forEach(h => h.vertices.forEach(v => { if (!v2h[v]) v2h[v] = []; v2h[v].push(h.id); }));
-  const adj = {}; hes.forEach(h => { adj[h.id] = new Set(); });
-  hes.forEach(h => h.vertices.forEach(v => (v2h[v] || []).forEach(o => { if (o !== h.id) adj[h.id].add(o); })));
-  return hes.map(h => { const ns = [...adj[h.id]].sort(); return { hid: h.id, neighbors: ns, sharedVertices: ns.map(nid => { const o = hes.find(x => x.id === nid); return o ? h.vertices.filter(v => o.vertices.map(String).includes(String(v))) : []; }) }; });
-}
-function buildV2V(hes) {
-  const edges = new Map();
-  hes.forEach(h => { for (let i = 0; i < h.vertices.length; i++) for (let j = i + 1; j < h.vertices.length; j++) { const a = String(h.vertices[i]), b = String(h.vertices[j]); const key = [a, b].sort().join("|||"); if (!edges.has(key)) edges.set(key, { src: a, dst: b, weight: 0, hyperedges: [] }); const e = edges.get(key); e.weight += h.weight ?? 1; e.hyperedges.push(h.id); } });
-  return [...edges.values()];
-}
-function buildCSR(hes) {
-  const allV = [...new Set(hes.flatMap(h => h.vertices.map(String)))].sort(vcmp);
-  const vIdx = new Map(allV.map((v, i) => [v, i]));
-  const offsets = [0]; const indices = [];
-  hes.forEach(h => { h.vertices.forEach(v => indices.push(vIdx.get(String(v)) ?? 0)); offsets.push(indices.length); });
-  return { vertexIds: allV, hyperedgeIds: hes.map(h => h.id), hyperedgeTimes: hes.map(h => h.time), hyperedgeWeights: hes.map(h => h.weight), h2vCSR: { rowType: "hyperedge", columnType: "vertex", offsets, indices } };
-}
-
-// ── Export helpers ─────────────────────────────────────────────────────────────
-const expH2V = r => r.map(x => x.hid + (x.time != null ? " [t=" + x.time + "]" : "") + (x.weight && x.weight !== 1 ? " @weight=" + x.weight : "") + ": " + x.vertices.join(", ")).join("\n");
-const expV2H = r => r.map(x => String(x.vid) + ": " + x.hyperedges.join(", ")).join("\n");
-const expH2H = r => r.map(x => x.hid + ": " + (x.neighbors.length ? x.neighbors.map((n, i) => n + "[shared: " + x.sharedVertices[i].join(",") + "]").join(", ") : "(none)")).join("\n");
-function expIncidence(hes) { const rows = ["hyperedge_id,vertex_id,time,weight"]; hes.forEach(h => h.vertices.forEach(v => rows.push(h.id + "," + v + "," + (h.time ?? "") + "," + (h.weight ?? 1)))); return rows.join("\n"); }
-function expBipartite(hes) { const rows = ["# Bipartite edge list", "source,target"]; hes.forEach(h => h.vertices.forEach(v => rows.push("V_" + v + ",H_" + h.id))); return rows.join("\n"); }
-function expClique(hes) { const rows = ["source,target,weight"], seen = new Set(); hes.forEach(h => { for (let i = 0; i < h.vertices.length; i++) for (let j = i + 1; j < h.vertices.length; j++) { const k = [String(h.vertices[i]), String(h.vertices[j])].sort().join(","); if (!seen.has(k)) { seen.add(k); rows.push(String(h.vertices[i]) + "," + String(h.vertices[j]) + "," + (h.weight ?? 1)); } } }); return rows.join("\n"); }
-function expMatrix(hes) { const allV = [...new Set(hes.flatMap(h => h.vertices.map(String)))].sort(vcmp); const header = ["vertex", ...hes.map(h => h.id)].join(","); const rows = allV.map(v => [v, ...hes.map(h => h.vertices.map(String).includes(v) ? "1" : "0")].join(",")); return [header, ...rows].join("\n"); }
-
-function computeStats(hes) {
-  if (!hes.length) return null;
-  const V = new Set(hes.flatMap(h => h.vertices.map(String)));
-  const c = hes.map(h => h.vertices.length);
-  const degMap = {}; hes.forEach(h => h.vertices.forEach(v => { const k = String(v); degMap[k] = (degMap[k] || 0) + 1; }));
-  const degs = Object.values(degMap);
-  return { E: hes.length, V: V.size, min: Math.min(...c), max: Math.max(...c), avg: (c.reduce((a, b) => a + b, 0) / c.length).toFixed(1), hasT: hes.some(h => h.time != null), hasW: hes.some(h => h.weight && h.weight !== 1), cards: c, degs };
-}
-function countTriads(hes) {
-  if (hes.length > 2000) return null;
-  const v2h = {}; hes.forEach(h => h.vertices.forEach(v => { if (!v2h[v]) v2h[v] = []; v2h[v].push(h.id); }));
-  const adj = {}; hes.forEach(h => { adj[h.id] = new Set(); });
-  hes.forEach(h => h.vertices.forEach(v => (v2h[v] || []).forEach(o => { if (o !== h.id) adj[h.id].add(o); })));
-  let count = 0;
-  hes.forEach(h => { const ns = [...adj[h.id]]; for (let a = 0; a < ns.length; a++) for (let b = a + 1; b < ns.length; b++) { if (adj[ns[a]] && adj[ns[a]].has(ns[b])) count++; } });
-  return Math.floor(count / 3);
-}
-function validateHes(hes) {
-  const issues = [];
-  const sigMap = {}; hes.forEach(h => { const sig = [...h.vertices].map(String).sort().join("|"); if (!sigMap[sig]) sigMap[sig] = []; sigMap[sig].push(h.id); });
-  Object.entries(sigMap).forEach(([sig, ids]) => { if (ids.length > 1) issues.push({ type: "duplicate", msg: "Duplicate hyperedges: " + ids.join(", ") + " share {" + sig.split("|").join(", ") + "}" }); });
-  hes.forEach(h => { if (h.vertices.length === 1) issues.push({ type: "selfloop", msg: h.id + " has only 1 vertex (self-loop)" }); if (h.vertices.length === 0) issues.push({ type: "empty", msg: h.id + " is empty" }); });
-  return issues;
-}
-
-// ── AI Prompt builder ─────────────────────────────────────────────────────────
-function buildAiPrompt(text) {
-  return `You are a graph and hypergraph data normalization assistant.
-Convert the user's input into canonical hypergraph JSON. Return ONLY valid JSON. No markdown.
-
-Required output schema:
-{
-  "metadata": { "source": "AI normalized input", "inputTypeDetected": "freeform text", "vertexType": "...", "hyperedgeType": "..." },
-  "canonicalHyperedges": [
-    { "id": "unique id", "vertices": ["v1","v2"], "time": null, "weight": 1, "attributes": {} }
-  ]
-}
-
-Rules: preserve all entities, do not invent data, deduplicate vertices per edge, null for missing time, weight 1 by default.
-Paste the returned JSON into the JSON input tab.
-
-User input:
-"""
-${text}
-"""`.trim();
-}
-
-// ── Custom parser (Web Worker) ────────────────────────────────────────────────
-const DEFAULT_CUSTOM_PARSER = `// Define: async function parseHypergraph(files, helpers)
-// files: [{name, text, size, type}]
-// helpers: { splitLines, unique }
-// Return: array of {id, vertices, time?, weight?}
-
-async function parseHypergraph(files, helpers) {
-  const hyperedges = [];
-  for (const file of files) {
-    const lines = helpers.splitLines(file.text, { comments: true });
-    for (const line of lines) {
-      const ci = line.indexOf(":");
-      if (ci === -1) continue;
-      const id = line.slice(0, ci).trim();
-      const vertices = line.slice(ci + 1).trim().split(/[\\s,]+/).filter(Boolean);
-      hyperedges.push({ id, vertices, time: null, weight: 1 });
-    }
-  }
-  return hyperedges;
-}`;
-
-function runCustomParser(code, files) {
-  const workerSrc = `
-    const splitLines=(text,opts={})=>{const{trim=true,skipEmpty=true,comments=false}=opts;return String(text??"").split(/\\r?\\n/).map(l=>{const u=comments?l.replace(/#.*$/,""):l;return trim?u.trim():u;}).filter(l=>!skipEmpty||l.length>0);};
-    const unique=arr=>[...new Set((arr??[]).map(s=>String(s).trim()).filter(Boolean))];
-    const parseCSVHelper=text=>{const ls=String(text??"").split(/\\r?\\n/).map(l=>l.trim()).filter(Boolean);if(!ls.length)return[];const hdrs=ls[0].split(",").map(h=>h.trim());return ls.slice(1).map(l=>{const vs=l.split(",").map(v=>v.trim());return Object.fromEntries(hdrs.map((h,i)=>[h,vs[i]??""]));});};
-    self.onmessage=async(e)=>{
-      const{code,files}=e.data;const logs=[];
-      const origLog=console.log,origWarn=console.warn;
-      console.log=(...a)=>{logs.push(a.map(String).join(" "));};
-      console.warn=(...a)=>{logs.push("WARN: "+a.map(String).join(" "));};
-      try{
-        const fn=new Function("files","helpers",code+"\\nreturn parseHypergraph(files,helpers);");
-        const result=await fn(files,{splitLines,unique,parseCSV:parseCSVHelper});
-        self.postMessage({ok:true,result:JSON.parse(JSON.stringify(result)),logs});
-      }catch(err){self.postMessage({ok:false,error:err?.message||String(err),logs});}
-      finally{console.log=origLog;console.warn=origWarn;}
-    };`;
-  return new Promise((resolve, reject) => {
-    const blob = new Blob([workerSrc], { type: "text/javascript" });
-    const url = URL.createObjectURL(blob);
-    const worker = new Worker(url);
-    const timer = setTimeout(() => { worker.terminate(); URL.revokeObjectURL(url); reject(new Error("Parser timed out (5s)")); }, 5000);
-    worker.onmessage = e => { clearTimeout(timer); worker.terminate(); URL.revokeObjectURL(url); e.data.ok ? resolve(e.data) : reject(Object.assign(new Error(e.data.error), { logs: e.data.logs })); };
-    worker.onerror = e => { clearTimeout(timer); worker.terminate(); URL.revokeObjectURL(url); reject(new Error(e.message)); };
-    worker.postMessage({ code, files });
-  });
-}
-
-// ── Chart ─────────────────────────────────────────────────────────────────────
-function BarChart({ data, color, label }) {
-  if (!data?.length) return null;
-  const mn = Math.min(...data), mx = Math.max(...data), bins = Math.min(20, mx - mn + 1);
-  const bw = Math.ceil((mx - mn + 1) / bins), buckets = Array(bins).fill(0);
-  data.forEach(v => { const i = Math.min(Math.floor((v - mn) / bw), bins - 1); buckets[i]++; });
-  const maxV = Math.max(...buckets);
-  return (
-    <div>
-      <div style={{ fontSize: 11, color: T.textFaint, marginBottom: 6, textTransform: "uppercase", letterSpacing: .6, fontWeight: 600 }}>{label}</div>
-      <div style={{ display: "flex", alignItems: "flex-end", gap: 2, height: 72 }}>
-        {buckets.map((v, i) => (<div key={i} title={(mn + i * bw) + (bw > 1 ? "–" + (mn + i * bw + bw - 1) : "") + " : " + v} style={{ flex: 1, background: color + "BB", borderRadius: "2px 2px 0 0", height: Math.max(2, (v / maxV) * 72) }} />))}
-      </div>
-      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: T.textFaint, marginTop: 2 }}><span>{mn}</span><span>{mx}</span></div>
-    </div>
-  );
-}
-
-// ── Canvas Visualization ───────────────────────────────────────────────────────
-// viewMode: "hypergraph" (ellipses) | "linegraph" (plain edges only, no ellipses)
-// layout: "force" | "circular" | "grid"
-function Viz({ hyperedges, vizLimit, setVizLimit }) {
-  const canvasRef = useRef(null); const stateRef = useRef(null); const animRef = useRef(null);
-  const [info, setInfo] = useState(null);
-  const [selHE, setSelHE] = useState(null); const [selV, setSelV] = useState(null);
-  const [zoom, setZoom] = useState(100);
-  const [search, setSearch] = useState("");
-  const [layout, setLayout] = useState("force");
-  const [viewMode, setViewMode] = useState("hypergraph"); // "hypergraph" | "linegraph"
-
-  const he = useMemo(() => hyperedges.slice(0, vizLimit), [hyperedges, vizLimit]);
-  const verts = useMemo(() => [...new Set(he.flatMap(h => h.vertices))], [he]);
-  // v2v edges for line graph mode
-  const v2vEdges = useMemo(() => {
-    const edges = new Map();
-    he.forEach(h => { for (let i = 0; i < h.vertices.length; i++) for (let j = i + 1; j < h.vertices.length; j++) { const a = String(h.vertices[i]), b = String(h.vertices[j]); const key = [a, b].sort().join("|||"); if (!edges.has(key)) edges.set(key, { u: h.vertices[i], v: h.vertices[j] }); } });
-    return [...edges.values()];
-  }, [he]);
-  const searchHit = useMemo(() => { if (!search.trim()) return null; const q = search.trim().toLowerCase(); return verts.find(v => String(v).toLowerCase() === q) || verts.find(v => String(v).toLowerCase().includes(q)) || null; }, [search, verts]);
-
-  function initPos(W, H) {
-    const nodes = {};
-    if (layout === "circular") {
-      verts.forEach((v, i) => { const a = (i / verts.length) * 2 * Math.PI - Math.PI / 2, r = Math.min(W, H) * 0.44; nodes[v] = { id: v, x: W / 2 + r * Math.cos(a), y: H / 2 + r * Math.sin(a), vx: 0, vy: 0 }; });
-    } else if (layout === "grid") {
-      // Proper grid layout: sqrt(n) columns
-      const cols = Math.max(2, Math.ceil(Math.sqrt(verts.length)));
-      const rows = Math.ceil(verts.length / cols);
-      const cw = (W - 80) / cols, rh = (H - 80) / rows;
-      verts.forEach((v, i) => { const col = i % cols, row = Math.floor(i / cols); nodes[v] = { id: v, x: 40 + cw * col + cw / 2, y: 40 + rh * row + rh / 2, vx: 0, vy: 0 }; });
-    } else {
-      // force — start on a circle with jitter
-      verts.forEach((v, i) => { const a = (i / verts.length) * 2 * Math.PI, r = Math.min(W, H) * 0.42; nodes[v] = { id: v, x: W / 2 + r * Math.cos(a) + (Math.random() - .5) * 60, y: H / 2 + r * Math.sin(a) + (Math.random() - .5) * 60, vx: 0, vy: 0 }; });
-    }
-    return nodes;
-  }
-
-  useEffect(() => {
-    const canvas = canvasRef.current; if (!canvas) return;
-    const DPR = window.devicePixelRatio || 1, W = canvas.offsetWidth, H = 520;
-    canvas.width = W * DPR; canvas.height = H * DPR; canvas.style.height = H + "px";
-    const ctx = canvas.getContext("2d"); ctx.scale(DPR, DPR);
-    const nodes = initPos(W, H);
-    stateRef.current = { nodes, transform: { x: 0, y: 0, s: 1 }, drag: null, pan: null, alpha: layout === "force" ? 1.0 : 0.0 };
-    let live = true;
-
-    function draw() {
-      if (!live || !stateRef.current) return;
-      const s = stateRef.current, t = s.transform, ns = s.nodes;
-      // Force simulation (only in force layout)
-      if (s.alpha > 0.001 && layout === "force") {
-        const A = s.alpha, arr = Object.values(ns);
-        for (let i = 0; i < arr.length; i++) for (let j = i + 1; j < arr.length; j++) { const a = arr[i], b = arr[j]; const dx = b.x - a.x, dy = b.y - a.y, d2 = dx * dx + dy * dy || 1, d = Math.sqrt(d2), f = 4000 / d2 * A; a.vx -= f * dx / d; a.vy -= f * dy / d; b.vx += f * dx / d; b.vy += f * dy / d; }
-        v2vEdges.forEach(({ u, v }) => { const a = ns[u], b = ns[v]; if (!a || !b) return; const dx = b.x - a.x, dy = b.y - a.y, d = Math.sqrt(dx * dx + dy * dy) || 1, f = (d - 90) * 0.03 * A; a.vx += f * dx / d; a.vy += f * dy / d; b.vx -= f * dx / d; b.vy -= f * dy / d; });
-        arr.forEach(n => { if (s.drag?.id === n.id) return; n.vx += (W / 2 - n.x) * 0.005 * A; n.vy += (H / 2 - n.y) * 0.005 * A; n.vx *= 0.75; n.vy *= 0.75; n.x += n.vx; n.y += n.vy; n.x = Math.max(24, Math.min(W - 24, n.x)); n.y = Math.max(24, Math.min(H - 24, n.y)); });
-        s.alpha *= 0.993;
-      }
-
-      ctx.clearRect(0, 0, W, H);
-      ctx.save(); ctx.translate(t.x, t.y); ctx.scale(t.s, t.s);
-
-      const selHeObj = selHE != null ? he.find(h => h.id === selHE) : null;
-      const hiVerts = new Set((selHeObj ? selHeObj.vertices : (selV != null ? [selV] : searchHit != null ? [searchHit] : [])).map(String));
-      const hiHEs = selV != null ? new Set(he.filter(h => h.vertices.map(String).includes(String(selV))).map(h => h.id))
-        : searchHit != null ? new Set(he.filter(h => h.vertices.map(String).includes(String(searchHit))).map(h => h.id))
-          : selHE != null ? new Set([selHE]) : new Set();
-      const anySelect = selHE != null || selV != null || searchHit != null;
-
-      if (viewMode === "hypergraph") {
-        // Draw hyperedge ellipses
-        he.forEach((h, i) => {
-          const pts = h.vertices.map(v => ns[v]).filter(Boolean); if (!pts.length) return;
-          const color = PALETTE[i % PALETTE.length];
-          const selected = hiHEs.has(h.id), dimmed = anySelect && !selected;
-          const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-          const rx = Math.max(28, Math.max(...pts.map(p => Math.abs(p.x - cx))) + 28);
-          const ry = Math.max(28, Math.max(...pts.map(p => Math.abs(p.y - cy))) + 28);
-          ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 2 * Math.PI);
-          ctx.fillStyle = color + (dimmed ? "08" : selected ? "22" : "12"); ctx.fill();
-          ctx.strokeStyle = color + (dimmed ? "22" : selected ? "EE" : "66");
-          ctx.lineWidth = selected ? 2.5 : 1.5; ctx.setLineDash(selected ? [] : [6, 4]); ctx.stroke(); ctx.setLineDash([]);
-          ctx.save(); ctx.font = selected ? "bold 12px system-ui" : "11px system-ui";
-          ctx.fillStyle = color + (dimmed ? "44" : selected ? "FF" : "BB"); ctx.textAlign = "center";
-          ctx.fillText(h.id + (h.time != null ? " [t=" + h.time + "]" : ""), cx, cy - ry + 16); ctx.restore();
-        });
-      }
-
-      // Draw edges (always shown; in linegraph mode this IS the graph)
-      v2vEdges.forEach(({ u, v }) => {
-        const a = ns[u], b = ns[v]; if (!a || !b) return;
-        const hi = hiVerts.has(String(u)) && hiVerts.has(String(v)), dim = anySelect && !hi;
-        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
-        ctx.strokeStyle = hi ? "rgba(79,62,232,0.85)" : "rgba(60,60,100," + (dim ? "0.05" : viewMode === "linegraph" ? "0.4" : "0.18") + ")";
-        ctx.lineWidth = hi ? 2.5 : viewMode === "linegraph" ? 1.5 : 1; ctx.stroke();
-      });
-
-      // Draw nodes
-      Object.values(ns).forEach(n => {
-        const isDrag = s.drag?.id === n.id;
-        const isHi = hiVerts.has(String(n.id)) || String(selV) === String(n.id) || String(searchHit) === String(n.id);
-        const dim = anySelect && !isHi;
-        const r = isHi ? 13 : isDrag ? 14 : 8;
-        if (isHi) { ctx.beginPath(); ctx.arc(n.x, n.y, r + 7, 0, 2 * Math.PI); ctx.fillStyle = "rgba(79,62,232,0.12)"; ctx.fill(); }
-        ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 2 * Math.PI);
-        ctx.fillStyle = isDrag ? T.accent : isHi ? T.accent : dim ? "#C8C8DC" : "#5A56C0"; ctx.fill();
-        ctx.strokeStyle = isHi ? "rgba(79,62,232,0.9)" : "rgba(80,80,160," + (dim ? "0.2" : "0.5") + ")";
-        ctx.lineWidth = isHi ? 2.5 : 1.5; ctx.stroke();
-        if (isHi || !dim) { ctx.font = isHi ? "bold 11px monospace" : "10px monospace"; ctx.fillStyle = isHi ? T.accent : "#444"; ctx.textAlign = "center"; ctx.fillText(String(n.id), n.x, n.y - (r + 10)); }
-      });
-
-      ctx.restore();
-      animRef.current = requestAnimationFrame(draw);
-    }
-    animRef.current = requestAnimationFrame(draw);
-    return () => { live = false; cancelAnimationFrame(animRef.current); };
-  }, [he, v2vEdges, selHE, selV, searchHit, layout, viewMode]);
-
-  function toWorld(cx, cy) { const t = stateRef.current?.transform || { x: 0, y: 0, s: 1 }; return { wx: (cx - t.x) / t.s, wy: (cy - t.y) / t.s }; }
-  function hitNode(wx, wy) { const s = stateRef.current; if (!s) return null; let best = null, bd = Infinity; Object.values(s.nodes).forEach(n => { const d = Math.hypot(n.x - wx, n.y - wy); if (d < 18 / s.transform.s && d < bd) { bd = d; best = n; } }); return best; }
-  function getXY(e) { const r = canvasRef.current.getBoundingClientRect(); const src = e.touches ? e.touches[0] : e; return { cx: src.clientX - r.left, cy: src.clientY - r.top }; }
-  const onDown = useCallback(e => { e.preventDefault(); const s = stateRef.current; if (!s) return; const { cx, cy } = getXY(e); const { wx, wy } = toWorld(cx, cy); const hit = hitNode(wx, wy); if (hit) { s.drag = { id: hit.id }; s.alpha = Math.max(s.alpha, 0.3); setSelV(v => String(v) === String(hit.id) ? null : hit.id); setSelHE(null); } else { s.pan = { cx, cy, tx: s.transform.x, ty: s.transform.y }; setSelV(null); setSelHE(null); } }, []);
-  const onMove = useCallback(e => {
-    e.preventDefault(); const s = stateRef.current; if (!s) return;
-    const { cx, cy } = getXY(e);
-    if (s.drag) { const { wx, wy } = toWorld(cx, cy); const n = s.nodes[s.drag.id]; if (n) { n.x = wx; n.y = wy; n.vx = 0; n.vy = 0; } }
-    else if (s.pan) { s.transform.x = s.pan.tx + (cx - s.pan.cx); s.transform.y = s.pan.ty + (cy - s.pan.cy); }
-    else {
-      const { wx, wy } = toWorld(cx, cy); const hit = hitNode(wx, wy);
-      if (hit) { const inHEs = he.filter(h => h.vertices.map(String).includes(String(hit.id))); setInfo({ x: cx, y: cy, title: String(hit.id), lines: ["degree: " + inHEs.length, "in: " + (inHEs.map(h => h.id).join(", ") || "none")] }); }
-      else if (viewMode === "hypergraph") {
-        let found = null, minR = Infinity;
-        he.forEach(h => { const pts = h.vertices.map(v => stateRef.current?.nodes[v]).filter(Boolean); if (!pts.length) return; const cx2 = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy2 = pts.reduce((s, p) => s + p.y, 0) / pts.length; const rx = Math.max(28, Math.max(...pts.map(p => Math.abs(p.x - cx2))) + 28), ry = Math.max(28, Math.max(...pts.map(p => Math.abs(p.y - cy2))) + 28); const ex = (wx - cx2) / rx, ey = (wy - cy2) / ry; if (ex * ex + ey * ey <= 1 && rx + ry < minR) { minR = rx + ry; found = h; } });
-        if (found) { const ls = ["cardinality: " + found.vertices.length, "vertices: " + found.vertices.join(", ")]; if (found.time != null) ls.push("time: " + found.time); if (found.weight && found.weight !== 1) ls.push("weight: " + found.weight); setInfo({ x: cx, y: cy, title: found.id, lines: ls }); }
-        else setInfo(null);
-      } else setInfo(null);
-    }
-  }, [he, viewMode]);
-  const onUp = useCallback(() => { const s = stateRef.current; if (s) { s.drag = null; s.pan = null; } }, []);
-  const onWheel = useCallback(e => { e.preventDefault(); const s = stateRef.current; if (!s) return; const r = canvasRef.current.getBoundingClientRect(); const cx = e.clientX - r.left, cy = e.clientY - r.top; const ns2 = Math.min(8, Math.max(0.1, s.transform.s * Math.exp(-e.deltaY * 0.001))); s.transform.x = cx - (cx - s.transform.x) * (ns2 / s.transform.s); s.transform.y = cy - (cy - s.transform.y) * (ns2 / s.transform.s); s.transform.s = ns2; setZoom(Math.round(ns2 * 100)); }, []);
-  useEffect(() => { const c = canvasRef.current; if (!c) return; c.addEventListener("wheel", onWheel, { passive: false }); return () => c.removeEventListener("wheel", onWheel); }, [onWheel]);
-  function reset() { const s = stateRef.current; if (s) { s.transform = { x: 0, y: 0, s: 1 }; s.alpha = 0.8; } setZoom(100); setSelHE(null); setSelV(null); }
-  function reheat() { const s = stateRef.current; if (s) s.alpha = 1.0; }
-  function downloadPNG() { const c = canvasRef.current; if (!c) return; const a = document.createElement("a"); a.href = c.toDataURL("image/png"); a.download = "hypergraph.png"; a.click(); }
-  const selInfo = useMemo(() => {
-    if (selHE != null) { const h = he.find(x => x.id === selHE); if (!h) return null; const attrs = [["vertices", h.vertices.join(", ")], ["cardinality", String(h.vertices.length)]]; if (h.time != null) attrs.push(["time", String(h.time)]); if (h.weight && h.weight !== 1) attrs.push(["weight", String(h.weight)]); return { type: "hyperedge", id: h.id, attrs }; }
-    if (selV != null) { const inHEs = he.filter(h => h.vertices.map(String).includes(String(selV))); return { type: "vertex", id: String(selV), attrs: [["degree", String(inHEs.length)], ["in", inHEs.map(h => h.id).join(", ") || "none"]] }; }
-    return null;
-  }, [selHE, selV, he]);
-
-  const btnBase = (active, color = T.teal) => ({ padding: "4px 10px", borderRadius: 7, fontSize: 12, fontWeight: active ? 700 : 400, border: "1px solid " + (active ? color : T.border), background: active ? color + "18" : "transparent", color: active ? color : T.textDim, cursor: "pointer" });
-
-  return (
-    <div>
-      {/* Toolbar row 1 */}
-      <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div style={{ width: 4, height: 22, background: T.accent, borderRadius: 2 }} />
-          <span style={{ fontSize: 17, fontWeight: 700, color: T.text }}>Graph Preview</span>
-        </div>
-        {/* View mode */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 13, color: T.textDim }}>view</span>
-          {[["hypergraph", "Hypergraph"], ["linegraph", "Line Graph"]].map(([id, label]) => (
-            <button key={id} onClick={() => setViewMode(id)} style={btnBase(viewMode === id, T.accent)}>{label}</button>
-          ))}
-        </div>
-        {/* Layout */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 13, color: T.textDim }}>layout</span>
-          {[["force", "Force"], ["circular", "Circular"], ["grid", "Grid"]].map(([id, label]) => (
-            <button key={id} onClick={() => setLayout(id)} style={btnBase(layout === id, T.teal)}>{label}</button>
-          ))}
-        </div>
-        {/* Show N */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 13, color: T.textDim }}>show</span>
-          {[10, 25, 50, 100, 200].map(n => (
-            <button key={n} onClick={() => setVizLimit(n)} style={{ padding: "4px 11px", borderRadius: 7, fontSize: 13, fontWeight: vizLimit === n ? 700 : 400, border: "1px solid " + (vizLimit === n ? T.accent : T.border), background: vizLimit === n ? T.accentLt : "transparent", color: vizLimit === n ? T.accent : T.textDim, cursor: "pointer" }}>{n}</button>
-          ))}
-          <span style={{ fontSize: 13, color: T.textFaint }}>of {hyperedges.length}</span>
-        </div>
-        <div style={{ marginLeft: "auto", display: "flex", gap: 8, alignItems: "center" }}>
-          <span style={{ fontSize: 12, color: T.textFaint, fontFamily: "monospace" }}>{zoom}%</span>
-          {[["reset", reset], ["reheat", reheat]].map(([l, f]) => (<button key={l} onClick={f} style={{ padding: "5px 12px", borderRadius: 7, border: "1px solid " + T.border, background: "transparent", color: T.textDim, fontSize: 13, cursor: "pointer" }}>{l}</button>))}
-          <button onClick={downloadPNG} style={{ padding: "5px 12px", borderRadius: 7, border: "1px solid " + T.border, background: "transparent", color: T.accent, fontSize: 13, cursor: "pointer", fontWeight: 600 }}>↓ PNG</button>
-        </div>
-      </div>
-      {/* Search */}
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search vertex…" style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid " + (searchHit ? T.accent : T.border), fontSize: 13, fontFamily: "monospace", outline: "none", width: 220, background: searchHit ? T.accentLt : T.surface, color: T.text }} />
-        {search && <button onClick={() => setSearch("")} style={{ fontSize: 12, color: T.textDim, background: "none", border: "none", cursor: "pointer" }}>✕</button>}
-        {searchHit && <span style={{ fontSize: 12, color: T.accent, fontWeight: 600 }}>Found: {String(searchHit)}</span>}
-        <span style={{ fontSize: 12, color: T.textFaint, marginLeft: "auto" }}>scroll=zoom · drag canvas=pan · drag node=move · click=select</span>
-      </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 260px", gap: 12 }}>
-        <div style={{ position: "relative", borderRadius: 14, overflow: "hidden", border: "1px solid " + T.border, background: "#FFFFFF", boxShadow: "0 4px 16px rgba(0,0,0,0.07)" }}>
-          <canvas ref={canvasRef} onMouseDown={onDown} onMouseMove={onMove} onMouseUp={onUp} onMouseLeave={() => { onUp(); setInfo(null); }} onTouchStart={onDown} onTouchMove={onMove} onTouchEnd={onUp} style={{ width: "100%", height: 520, display: "block", cursor: "crosshair" }} />
-          {info && (<div style={{ position: "absolute", left: Math.min(info.x + 16, 400), top: Math.max(0, info.y - 12), background: "rgba(255,255,255,0.97)", border: "1px solid " + T.border, borderRadius: 10, padding: "10px 16px", pointerEvents: "none", fontSize: 13, fontFamily: "monospace", color: T.text, zIndex: 10, boxShadow: "0 4px 20px rgba(0,0,0,0.12)", whiteSpace: "nowrap" }}><div style={{ fontWeight: 700, color: T.accent, marginBottom: 5 }}>{info.title}</div>{info.lines.map((l, i) => <div key={i} style={{ color: T.textDim, lineHeight: 1.8 }}>{l}</div>)}</div>)}
-          <div style={{ position: "absolute", bottom: 12, right: 16, fontSize: 11, color: T.textFaint, fontFamily: "monospace", userSelect: "none" }}>
-            {viewMode === "hypergraph" ? "rings=hyperedges · dots=vertices" : "edges=co-membership · dots=vertices"}
-          </div>
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 12, padding: 16, boxShadow: "0 2px 8px rgba(0,0,0,0.05)", minHeight: 100 }}>
-            {selInfo ? (<><div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, fontWeight: 600 }}>Selected</div><div style={{ fontFamily: "monospace", fontWeight: 700, fontSize: 17, color: selInfo.type === "hyperedge" ? T.accent : T.teal, marginBottom: 10 }}>{selInfo.id}</div>{selInfo.attrs.map(([k, v]) => (<div key={k} style={{ marginBottom: 9 }}><div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: .7, marginBottom: 2, fontWeight: 600 }}>{k}</div><div style={{ fontSize: 13, color: T.text, fontFamily: "monospace", wordBreak: "break-all", lineHeight: 1.6 }}>{v}</div></div>))}<button onClick={() => { setSelHE(null); setSelV(null); }} style={{ marginTop: 4, fontSize: 12, color: T.textDim, background: "none", border: "1px solid " + T.border, borderRadius: 6, padding: "4px 12px", cursor: "pointer" }}>clear ×</button></>) : (<div style={{ color: T.textFaint, fontSize: 13, textAlign: "center", padding: "20px 0", lineHeight: 1.8 }}>Click a node or<br />ring to inspect</div>)}
-          </div>
-          <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 12, padding: 10, flex: 1, overflowY: "auto", maxHeight: 380, boxShadow: "0 2px 8px rgba(0,0,0,0.05)" }}>
-            <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, fontWeight: 600, padding: "0 4px" }}>Hyperedges ({he.length})</div>
-            {he.map((h, i) => (<div key={h.id} onClick={() => { setSelHE(v => v === h.id ? null : h.id); setSelV(null); }} style={{ display: "flex", alignItems: "center", gap: 8, padding: "7px 10px", borderRadius: 8, cursor: "pointer", marginBottom: 3, background: selHE === h.id ? T.accentLt : "transparent", border: "1px solid " + (selHE === h.id ? T.accent + "55" : "transparent"), transition: "all .12s" }}><div style={{ width: 10, height: 10, borderRadius: 3, flexShrink: 0, background: PALETTE[i % PALETTE.length] }} /><span style={{ fontFamily: "monospace", fontSize: 13, fontWeight: 700, color: selHE === h.id ? T.accent : T.text }}>{h.id}</span>{h.time != null && <span style={{ fontSize: 10, color: T.teal }}>t{h.time}</span>}{h.weight && h.weight !== 1 && <span style={{ fontSize: 10, color: T.amber }}>w{h.weight}</span>}<span style={{ fontSize: 12, color: T.textDim, marginLeft: "auto", fontFamily: "monospace" }}>{h.vertices.length}v</span></div>))}
-          </div>
-        </div>
-      </div>
-      <div style={{ marginTop: 10, display: "flex", gap: 6, flexWrap: "wrap" }}>
-        {[...verts].sort(vcmp).map(v => { const active = String(selV) === String(v) || (selHE != null && he.find(h => h.id === selHE)?.vertices.map(String).includes(String(v))) || String(searchHit) === String(v); return (<div key={String(v)} onClick={() => { setSelV(x => String(x) === String(v) ? null : v); setSelHE(null); }} style={{ padding: "4px 12px", borderRadius: 16, cursor: "pointer", border: "1px solid " + (active ? T.accent : T.border), background: active ? T.accentLt : "transparent", fontSize: 13, fontFamily: "monospace", color: active ? T.accent : T.textDim, transition: "all .12s", fontWeight: active ? 700 : 400 }}>{String(v)}</div>); })}
-      </div>
-    </div>
-  );
-}
-
-// ── UI Atoms ──────────────────────────────────────────────────────────────────
-const inputSt = { width: "100%", background: T.surface, border: "1px solid " + T.border, borderRadius: 10, color: T.text, fontSize: 14, fontFamily: "monospace", padding: "12px 14px", resize: "vertical", boxSizing: "border-box", outline: "none", lineHeight: 1.7 };
-function Pill({ label, sub, active, onClick, color }) {
-  const c = color ?? T.accent;
-  return (
-    <button onClick={onClick} style={{ padding: "8px 16px", borderRadius: 10, border: "1px solid", textAlign: "left", borderColor: active ? c : T.border, background: active ? c + "18" : "transparent", color: active ? c : T.textDim, fontSize: 14, fontWeight: active ? 700 : 400, cursor: "pointer", transition: "all .15s" }}>
-      <div style={{ fontWeight: 600 }}>{label}</div>
-      {sub && <div style={{ fontSize: 11, color: active ? c + "99" : T.textFaint, marginTop: 2 }}>{sub}</div>}
-    </button>
-  );
-}
-function StatCard({ label, value, color }) {
-  return (
-    <div style={{ padding: "16px 20px", background: T.surface, border: "1px solid " + T.border, borderRadius: 12, boxShadow: "0 2px 6px rgba(0,0,0,0.05)" }}>
-      <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: .8, marginBottom: 6, fontWeight: 600 }}>{label}</div>
-      <div style={{ fontSize: 28, fontWeight: 800, color, fontFamily: "monospace", lineHeight: 1 }}>{value}</div>
-    </div>
-  );
-}
-function MappingBox({ title, color, text, rows, cols }) {
-  return (
-    <div style={{ display: "flex", flexDirection: "column" }}>
-      <div style={{ fontSize: 15, fontWeight: 700, color, marginBottom: 8, fontFamily: "monospace" }}>{title}</div>
-      <div style={{ border: "1px solid " + T.border, borderRadius: 10, overflow: "hidden", flex: 1 }}>
-        <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: 220 }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, fontFamily: "monospace" }}>
-            <thead style={{ position: "sticky", top: 0, zIndex: 1 }}>
-              <tr>{cols.map(c => (<th key={c} style={{ textAlign: "left", padding: "8px 12px", background: T.card, color: T.textDim, fontWeight: 600, fontSize: 11, letterSpacing: .5, textTransform: "uppercase", borderBottom: "1px solid " + T.border, whiteSpace: "nowrap" }}>{c}</th>))}</tr>
-            </thead>
-            <tbody>{rows.map((row, i) => (<tr key={i} style={{ background: i % 2 ? T.card : T.surface }}>{row.map((cell, j) => (<td key={j} style={{ padding: "7px 12px", color: j === 0 ? color : T.text, fontWeight: j === 0 ? 700 : 400, borderBottom: "1px solid " + T.border + "44", maxWidth: 300, wordBreak: "break-all", lineHeight: 1.5 }}>{cell}</td>))}</tr>))}</tbody>
-          </table>
-        </div>
-        <div style={{ borderTop: "1px solid " + T.border, padding: "10px 12px", background: T.card }}>
-          <pre style={{ margin: 0, fontSize: 12, fontFamily: "monospace", color, whiteSpace: "pre-wrap", maxHeight: 60, overflowY: "auto", lineHeight: 1.6 }}>{text.slice(0, 300)}{text.length > 300 ? "\n..." : ""}</pre>
-        </div>
-      </div>
-    </div>
-  );
-}
-function useUpload(cb) {
-  const r = useRef(null);
-  const go = () => r.current?.click();
-  const el = React.createElement("input", { type: "file", accept: ".txt,.csv,.json", ref: r, style: { display: "none" }, onChange: e => { const f = e.target.files?.[0]; if (!f) return; const rd = new FileReader(); rd.onload = ev => cb(ev.target.result, f); rd.readAsText(f); e.target.value = ""; } });
-  return [el, go];
-}
-function useMultiUpload(cb) {
-  const r = useRef(null);
-  const go = () => r.current?.click();
-  const el = React.createElement("input", { type: "file", accept: ".txt,.csv,.json,.tsv", multiple: true, ref: r, style: { display: "none" }, onChange: e => { const files = [...e.target.files]; if (!files.length) return; Promise.all(files.map(f => new Promise(res => { const rd = new FileReader(); rd.onload = ev => res({ name: f.name, text: ev.target.result, size: f.size, type: f.type }); rd.readAsText(f); }))).then(cb); e.target.value = ""; } });
-  return [el, go];
-}
-
-// ── Format list (input formats only — no advanced tools) ──────────────────────
 const FMTS = [
-  { id: "simple", label: "H2V", sub: "h0 [t=10]: A, B" },
-  { id: "cornell", label: "Cornell / SNAP", sub: "nverts + simplices + times" },
-  { id: "incidence", label: "Incidence List", sub: "hid, vid, time, weight" },
-  { id: "csv", label: "CSV", sub: "each row = one hyperedge" },
-  { id: "edgelist", label: "Edge List", sub: "v1 v2 per row" },
-  { id: "json", label: "JSON", sub: "[{id, vertices, time?, weight?}]" },
-  { id: "v2h", label: "V2H", sub: "A: h0, h2" },
-  { id: "h2h", label: "H2H", sub: "h0: h1[shared: A,B]" },
-  { id: "csr_json", label: "CSR JSON", sub: "{vertexIds, h2vCSR:{offsets,indices}}" },
-  { id: "csr_csv", label: "CSR / CSC CSV", sub: "vertexIds, rowOffsets, columnIndices…" },
-  { id: "adjlist", label: "Adjacency List", sub: "node: neighbor …" },
-  { id: "freeform", label: "Freeform / NLP", sub: "natural language → extract" },
+  { id: "simple", label: "H2V / Simple", sub: "h0: A, B @time=2024", group: "core" },
+  { id: "cornell", label: "Cornell / SNAP", sub: "nverts + simplices + times", group: "core" },
+  { id: "incidence", label: "Incidence Edge List", sub: "hid, vid, time, weight per row", group: "core" },
+  { id: "csv", label: "CSV", sub: "each row = one hyperedge", group: "core" },
+  { id: "edgelist", label: "Edge List", sub: "v1 v2 per row", group: "core" },
+  { id: "json", label: "JSON", sub: "[{id, vertices}] or canonical object", group: "core" },
+  { id: "v2h", label: "V2H", sub: "A: h0, h2", group: "core" },
+  { id: "h2h", label: "H2H", sub: "h0: h1[shared: A,B]", group: "core" },
+  { id: "csr_json", label: "CSR JSON", sub: "{vertexIds, h2vCSR:{offsets,indices}}", group: "core" },
+  { id: "csr_csv", label: "CSR / CSC CSV", sub: "vertexIds, rowOffsets, columnIndices…", group: "core" },
+  { id: "adjlist", label: "Adjacency List", sub: "node: neighbor neighbor …", group: "core" },
+  { id: "freeform", label: "Freeform / NLP", sub: "natural language → auto extract", group: "advanced" },
+  { id: "ai_prompt", label: "AI Prompt", sub: "generate prompt for Claude / GPT", group: "advanced" },
+  { id: "custom", label: "Custom Parser", sub: "write your own JS parser", group: "advanced" },
+  { id: "batch", label: "Batch Updates", sub: "ADD_HYPEREDGE · REMOVE_VERTEX · …", group: "advanced" },
 ];
 
 const EX = {
@@ -724,68 +76,119 @@ const EX = {
   csr_json: JSON.stringify({ vertexIds: ["1", "2", "3", "4", "5"], hyperedgeIds: ["h0", "h1", "h2"], hyperedgeTimes: [10, 15, 21], h2vCSR: { offsets: [0, 3, 5, 9], indices: [0, 1, 2, 1, 3, 0, 2, 3, 4] } }, null, 2),
   csr_csv: "vertexIds,1,2,3,4,5\nhyperedgeIds,h0,h1,h2\nrowOffsets,0,3,5,9\ncolumnIndices,0,1,2,1,3,0,2,3,4\nhyperedgeTimes,10,15,21",
   adjlist: "1: 2 3\n2: 1 4\n3: 1 4\n4: 2 3",
-  freeform: "Paper 1 has Alice, Bob, and Charlie as co-authors. Paper 2 involves Bob, Charlie, and David.",
+  freeform: "Paper 1 has Alice, Bob, and Charlie as co-authors. Paper 2 involves Bob, Charlie, and David. Paper 3 was written by Alice and David together.",
+  ai_prompt: "Paper 1 has Alice, Bob, and Charlie as co-authors.\nPaper 2 involves Bob, Charlie, and David.\nTransaction T10 includes Milk, Bread, Eggs.\nEvent EV1 includes P01, P02, P03.",
+  custom: DEFAULT_CUSTOM_PARSER,
+  batch: "ADD_HYPEREDGE h5: A, B, C\nREMOVE_HYPEREDGE h1\nADD_VERTEX h0: D\nREMOVE_VERTEX h2: A\nUPDATE_WEIGHT h0: 2.5\nUPDATE_TIME h0: 2027\nSET_ATTR h0: priority=high",
 };
 
-// ── App ────────────────────────────────────────────────────────────────────────
+// ── App ───────────────────────────────────────────────────────────────────────
 function AppCore() {
-  // Input format state
   const [fmt, setFmt] = useState("simple");
   const [texts, setTexts] = useState({});
   const [nv, setNv] = useState(""); const [sv, setSv] = useState(""); const [tv, setTv] = useState("");
-
   // Custom parser state
   const [customCode, setCustomCode] = useState(DEFAULT_CUSTOM_PARSER);
+  const [customCodeVersion, setCustomCodeVersion] = useState(0);
+  const [customCodeSource, setCustomCodeSource] = useState("default");
+  const [customCodeBinding, setCustomCodeBinding] = useState(null);
   const [customFiles, setCustomFiles] = useState([]);
   const [customResult, setCustomResult] = useState(null);
   const [customErr, setCustomErr] = useState("");
   const [customRunning, setCustomRunning] = useState(false);
   const [customLogs, setCustomLogs] = useState([]);
-
-  // Batch state — text keyed separately (not part of texts map)
-  const [batchText, setBatchText] = useState("");
+  const [customResultId, setCustomResultId] = useState(null);
+  // Optional local-model assist. Settings contain no keys and requests remain local-only.
+  const [localModelConfig, setLocalModelConfig] = useState(loadLocalModelConfig);
+  const [localModelStatus, setLocalModelStatus] = useState("disconnected");
+  const [localModelMessage, setLocalModelMessage] = useState(
+    localModelConfig.provider === "none" ? LOCAL_MODEL_DISABLED_MESSAGE : "Settings loaded. Start the external local runtime, then test the connection.",
+  );
+  const [localModelModels, setLocalModelModels] = useState([]);
+  const [localModelBusy, setLocalModelBusy] = useState(false);
+  const [lastModelAssist, setLastModelAssist] = useState(null);
+  const [modelDebug, setModelDebug] = useState(null);
+  // Agent uploads are isolated by event; file actions always use the active batch.
+  const [agentFileBatches, setAgentFileBatches] = useState([]);
+  const [activeBatchId, setActiveBatchId] = useState(null);
+  const [lastTouchedBatchId, setLastTouchedBatchId] = useState(null);
+  const [batchVersion, setBatchVersion] = useState(0);
+  const batchCounterRef = useRef(0);
+  const uploadNonceRef = useRef(0);
+  const customResultCounterRef = useRef(0);
+  const modelRunCounterRef = useRef(0);
+  const starterCounterRef = useRef(0);
+  // Batch state
   const [applyBatch, setApplyBatch] = useState(false);
-  const [batchWarnings, setBatchWarnings] = useState([]);
-
-  // AI Prompt text
-  const [aiText, setAiText] = useState("");
-
-  // Active advanced tool panel (shown AFTER convert, below results)
-  // null | "freeform" | "ai_prompt" | "custom" | "batch"
-  const [advTool, setAdvTool] = useState(null);
-
+  // (batchWarnings is derived below, together with finalHes)
   // Output state
-  const [hes, setHes] = useState(null);
-  const [warnings, setWarnings] = useState([]);
-  const [err, setErr] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [vizLimit, setVizLimit] = useState(50);
-  const [activeSection, setActiveSection] = useState("mappings");
+  const [hes, setHes] = useState(null); const [warnings, setWarnings] = useState([]); const [err, setErr] = useState(""); const [loading, setLoading] = useState(false);
+  const [vizLimit, setVizLimit] = useState(50); const [activeSection, setActiveSection] = useState("mappings");
+  const [graphVersion, setGraphVersion] = useState(0);
   const [notice, setNotice] = useState("");
+  const vizRef = useRef(null);
   const showNotice = msg => { setNotice(msg); setTimeout(() => setNotice(""), 3500); };
+  const activeAgentBatch = useMemo(
+    () => agentFileBatches.find(batch => batch.id === activeBatchId) ?? null,
+    [activeBatchId, agentFileBatches],
+  );
+  const agentFiles = activeAgentBatch?.files ?? [];
+  const agentDetection = activeAgentBatch?.detectedFormat ?? null;
+  const activeBatchRef = useRef({ id: activeBatchId, version: activeAgentBatch?.version ?? 0 });
+
+  useEffect(() => {
+    activeBatchRef.current = { id: activeBatchId, version: activeAgentBatch?.version ?? 0 };
+  }, [activeAgentBatch?.version, activeBatchId]);
+
+  useEffect(() => {
+    saveLocalModelConfig({
+      provider: localModelConfig.provider,
+      baseUrl: localModelConfig.baseUrl,
+      model: localModelConfig.model,
+      temperature: localModelConfig.temperature,
+      timeoutMs: localModelConfig.timeoutMs,
+      maxPreviewFiles: localModelConfig.maxPreviewFiles,
+      maxPreviewLinesPerFile: localModelConfig.maxPreviewLinesPerFile,
+    });
+  }, [localModelConfig]);
 
   const txt = texts[fmt] ?? "";
-  const setTxt = useCallback(v => setTexts(p => ({ ...p, [fmt]: v })), [fmt]);
+  const setTxt = useCallback(v => {
+    if (fmt === "batch" && applyBatch && hes?.length) setGraphVersion(version => version + 1);
+    setTexts(previous => ({ ...previous, [fmt]: v }));
+  }, [applyBatch, fmt, hes]);
 
-  // File uploads
+  function updateCustomCode(code, source = "user", binding = undefined) {
+    setCustomCode(code);
+    setCustomCodeSource(source);
+    if (binding !== undefined) setCustomCodeBinding(binding);
+    else if (source === "default" || source === "example") setCustomCodeBinding(null);
+    setCustomCodeVersion(version => version + 1);
+  }
+
   const [fEl, fGo] = useUpload((c, f) => { setTxt(c); showNotice("Loaded: " + f.name); });
   const [nvEl, nvGo] = useUpload(c => setNv(c));
   const [svEl, svGo] = useUpload(c => setSv(c));
   const [tvEl, tvGo] = useUpload(c => setTv(c));
-  const [cfEl, cfGo] = useMultiUpload(files => { setCustomFiles(files); showNotice(files.length + " file(s) loaded."); });
+  const [cfEl, cfGo] = useMultiUpload(files => { setCustomFiles(files); setCustomCodeBinding(null); setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]); showNotice(files.length + " file(s) loaded."); });
 
   function loadEx() {
     if (fmt === "cornell") { setNv(EX.cornell.nv); setSv(EX.cornell.sv); setTv(EX.cornell.tv); }
+    else if (fmt === "custom") { updateCustomCode(EX.custom, "example"); }
     else setTxt(EX[fmt] || "");
   }
-  // Switching input format does NOT clear hes — data persists
-  function sw(f) { setFmt(f); setErr(""); }
+  function sw(f) {
+    setFmt(f);
+    if (hes?.length) setGraphVersion(version => version + 1);
+    setHes(null); setErr(""); setWarnings([]);
+  }
 
   function copyAiPrompt() {
-    const raw = aiText.trim() || "(paste your text above)";
-    navigator.clipboard.writeText(buildAiPrompt(raw))
-      .then(() => showNotice("AI prompt copied! Paste into Claude or ChatGPT, then paste the JSON back in the JSON tab."))
-      .catch(() => showNotice("Copy failed — copy from the preview below."));
+    const rawText = txt || "(paste your text above first)";
+    const prompt = buildAiPrompt(rawText);
+    navigator.clipboard.writeText(prompt)
+      .then(() => showNotice("AI prompt copied! Paste into Claude or ChatGPT, then paste the returned JSON into the JSON tab."))
+      .catch(() => showNotice("Copy failed — please copy manually from the preview below."));
   }
 
   function autoDetectFmt() {
@@ -796,79 +199,1647 @@ function AppCore() {
     showNotice("Auto-detected format: " + detected);
   }
 
-  const parse = useCallback(() => {
-    setErr(""); setLoading(true); setHes(null); setWarnings([]);
-    setTimeout(() => {
+  const parseAndCommit = useCallback((targetFormat, payload, { preserveOnError = false } = {}) => {
+    setErr(""); setLoading(true);
+    if (!preserveOnError) { setHes(null); setWarnings([]); }
+    return new Promise(resolve => setTimeout(() => {
       try {
-        let raw;
-        if (fmt === "cornell") { if (!nv || !sv) throw new Error("nverts and simplices required."); raw = parseCornell(nv, sv, tv || null); }
-        else if (fmt === "simple") raw = parseSimple(txt);
-        else if (fmt === "incidence") raw = parseIncidence(txt);
-        else if (fmt === "csv") raw = parseCSVFmt(txt);
-        else if (fmt === "edgelist") raw = parseEdgeList(txt);
-        else if (fmt === "json") raw = parseJSON(txt);
-        else if (fmt === "v2h") raw = parseV2HText(txt);
-        else if (fmt === "h2h") raw = parseH2HText(txt);
-        else if (fmt === "csr_json") raw = parseCSRJson(txt);
-        else if (fmt === "csr_csv") raw = parseCSRCsv(txt);
-        else if (fmt === "adjlist") raw = parseAdjList(txt);
-        else if (fmt === "freeform") raw = parseFreeform(txt);
+        const raw = parseInputFormat(targetFormat, payload);
         if (!raw || !raw.length) throw new Error("No hyperedges found. Check your input.");
         const { hyperedges: norm, warnings: w } = normalizeHyperedges(raw);
         setHes(norm); setWarnings(w); setActiveSection("mappings");
-      } catch (e) { setErr(e.message); }
+        setGraphVersion(version => version + 1);
+        const vertices = new Set(norm.flatMap(hyperedge => hyperedge.vertices.map(String))).size;
+        const incidences = norm.reduce((sum, hyperedge) => sum + hyperedge.vertices.length, 0);
+        resolve({ ok: true, hyperedgeCount: norm.length, vertexCount: vertices, incidenceCount: incidences, parsedHyperedges: norm });
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        setErr(message);
+        resolve({ ok: false, error: message });
+      }
       finally { setLoading(false); }
-    }, 10);
-  }, [fmt, nv, sv, tv, txt]);
+    }, 10));
+  }, []);
 
-  // Custom parser
-  async function runCustom() {
-    setCustomErr(""); setCustomResult(null); setCustomLogs([]); setCustomRunning(true);
+  const parse = useCallback(() => {
+    if (fmt === "custom" || fmt === "ai_prompt") {
+      return Promise.resolve({ ok: false, error: "This route does not use the standard parser." });
+    }
+    return parseAndCommit(fmt, { text: txt, nverts: nv, simplices: sv, times: tv }, { preserveOnError: true });
+  }, [fmt, nv, parseAndCommit, sv, tv, txt]);
+
+  function payloadForAgentFiles(files, targetFormat) {
+    if (targetFormat === "cornell") {
+      const byName = fragment => files.find(file => file.name.toLowerCase().includes(fragment))?.text ?? "";
+      return { nverts: byName("nverts"), simplices: byName("simplices"), times: byName("times") };
+    }
+    return { text: files[0]?.text ?? "" };
+  }
+
+  function stageAgentFiles(files, targetFormat) {
+    if (!files.length) return { ok: false, error: "Upload at least one file first." };
+    if (targetFormat === "custom") {
+      setCustomFiles(files);
+      setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+      setFmt("custom"); setErr("");
+      return { ok: true, formatId: "custom", label: "Custom Parser" };
+    }
+    if (targetFormat === "cornell") {
+      const payload = payloadForAgentFiles(files, targetFormat);
+      if (!payload.nverts || !payload.simplices) {
+        return { ok: false, error: "Cornell / SNAP routing needs both nverts and simplices files." };
+      }
+      setNv(payload.nverts); setSv(payload.simplices); setTv(payload.times);
+      setFmt("cornell"); setErr("");
+      return { ok: true, formatId: "cornell", label: "Cornell / SNAP" };
+    }
+    if (files.length !== 1) {
+      return { ok: false, error: "Multiple files need Cornell / SNAP or Custom Parser routing." };
+    }
+    const details = getFormatDetails(targetFormat);
+    if (!details) return { ok: false, error: "That uploaded-file route is not supported." };
+    setTexts(previous => ({ ...previous, [targetFormat]: files[0].text }));
+    setFmt(targetFormat); setErr("");
+    return { ok: true, formatId: targetFormat, label: details.label };
+  }
+
+  function buildAgentBatch(files, id, label, existingMode = null) {
+    const analysis = analyzeUploadBatch(files, autoDetect);
+    const parseMode = analysis.detectedFormat.formatId === "cornell"
+      ? "together"
+      : existingMode ?? (files.length === 1 ? "together" : "unknown");
+    return {
+      id,
+      label,
+      version: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      files,
+      fileSummaries: analysis.fileSummaries,
+      detectedFormat: analysis.detectedFormat,
+      detectedRoles: analysis.detectedRoles,
+      parseMode,
+      metadataOnly: analysis.metadataOnly,
+      batchUpdate: analysis.batchUpdate,
+      separateGraphFiles: analysis.separateGraphFiles,
+      mixedFormats: analysis.mixedFormats,
+      modelStatus: "none",
+      parserStatus: "none",
+      modelRuns: [],
+      statsSnapshot: null,
+      mappingSpec: null,
+      mappingSource: "none",
+      mappingRevision: 0,
+      mappingSpecStatus: "none",
+      mappingSpecValidationErrors: [],
+      mappingValidationWarnings: [],
+      mappingRepairNotes: [],
+      mappingInformationalNotes: [],
+      deterministicDraftMapping: null,
+      modelRefinedMapping: null,
+      repairedMapping: null,
+      mappingValidation: null,
+      selectedMappingForParser: null,
+      preMappingDiagnostics: null,
+      mappingSpecAccepted: false,
+      mappingFeedback: {
+        accepted: false,
+        rejected: false,
+        corrected: false,
+        parserWorked: null,
+        notes: "",
+      },
+      mappingPreview: null,
+      mappingUserIntent: "",
+      generatedParserFromMapping: "",
+      expectedOutputComparison: null,
+      fineTuneExamples: [],
+      status: "active",
+    };
+  }
+
+  function recordBatchModelRun(batchId, run) {
+    setAgentFileBatches(current => current.map(batch => {
+      if (batch.id !== batchId) return batch;
+      const modelRuns = [...(batch.modelRuns ?? []), run].slice(-8);
+      const modelStatus = run.status === "generated"
+        ? "generated"
+        : run.status === "repaired"
+          ? "repaired"
+          : run.status === "failed"
+            ? "failed"
+            : batch.modelStatus;
+      return {
+        ...batch,
+        modelRuns,
+        modelStatus,
+        parserStatus: run.parserInserted ? "inserted" : batch.parserStatus,
+        updatedAt: new Date().toISOString(),
+      };
+    }));
+  }
+
+  function updateBatchParserStatus(batchId, parserStatus, statsSnapshot = undefined) {
+    if (!batchId) return;
+    setAgentFileBatches(current => current.map(batch => batch.id === batchId ? {
+      ...batch,
+      parserStatus,
+      ...(statsSnapshot === undefined ? {} : { statsSnapshot }),
+      updatedAt: new Date().toISOString(),
+    } : batch));
+  }
+
+  function updateBatchMapping(batchId, patch) {
+    if (!batchId) return;
+    setAgentFileBatches(current => current.map(batch => batch.id === batchId ? {
+      ...batch,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    } : batch));
+    setBatchVersion(version => version + 1);
+  }
+
+  function mappingPreviewFor(batch) {
+    return buildSafeModelPreview(batch, {
+      maxPreviewFiles: localModelConfig.maxPreviewFiles,
+      maxPreviewLinesPerFile: localModelConfig.maxPreviewLinesPerFile,
+    });
+  }
+
+  function buildMappingWorkflow(batch, candidate = null, {
+    preview = null,
+    deterministicDraft = null,
+    diagnostics = null,
+    expectedOutputComparison = null,
+  } = {}) {
+    const safePreview = preview ?? mappingPreviewFor(batch);
+    const preMapping = deterministicDraft && diagnostics
+      ? { spec: deterministicDraft, diagnostics }
+      : buildDeterministicPreMapping(batch, safePreview);
+    const repair = autoRepairMappingSpec(candidate ?? preMapping.spec, {
+      batch,
+      preview: safePreview,
+      deterministicDraft: preMapping.spec,
+      diagnostics: preMapping.diagnostics,
+    });
+    const repairedCandidate = candidate !== null && repair.originalSpec == null ? null : repair.spec;
+    const validation = validateMappingWithSeverity(repairedCandidate, {
+      batch,
+      preview: safePreview,
+      repairNotes: repair.repairNotes,
+      autoRepairWarnings: repair.warnings,
+      expectedOutputComparison,
+    });
+    return { preview: safePreview, preMapping, repair, validation };
+  }
+
+  function mappingPatchFromWorkflow(workflow, source, userIntent, extra = {}) {
+    return {
+      mappingSpec: workflow.validation.spec,
+      mappingSource: source,
+      mappingSpecStatus: workflow.validation.status,
+      mappingSpecValidationErrors: workflow.validation.fatalErrors,
+      mappingValidationWarnings: workflow.validation.warnings,
+      mappingRepairNotes: workflow.validation.repairNotes,
+      mappingInformationalNotes: workflow.validation.informationalNotes,
+      deterministicDraftMapping: workflow.preMapping.spec,
+      repairedMapping: workflow.validation.spec,
+      mappingValidation: {
+        fatalErrors: workflow.validation.fatalErrors,
+        repairableErrors: workflow.validation.repairableErrors,
+        repairNotes: workflow.validation.repairNotes,
+        warnings: workflow.validation.warnings,
+        informationalNotes: workflow.validation.informationalNotes,
+        status: workflow.validation.status,
+      },
+      selectedMappingForParser: workflow.validation.canGenerateParser ? "repairedMapping" : null,
+      preMappingDiagnostics: workflow.preMapping.diagnostics,
+      mappingPreview: workflow.preview,
+      mappingUserIntent: userIntent,
+      ...extra,
+    };
+  }
+
+  function generateDeterministicMapping(userIntent = "Infer a mapping without a model") {
+    if (!activeAgentBatch) return { ok: false, error: "Upload an active file batch first." };
+    const workflow = buildMappingWorkflow(activeAgentBatch);
+    updateBatchMapping(activeAgentBatch.id, mappingPatchFromWorkflow(
+      workflow,
+      workflow.repair.changed ? "deterministic repaired" : "deterministic draft",
+      userIntent,
+      {
+        mappingRevision: (activeAgentBatch.mappingRevision ?? 0) + 1,
+        modelRefinedMapping: null,
+        mappingSpecAccepted: false,
+        generatedParserFromMapping: "",
+        mappingFeedback: {
+          ...(activeAgentBatch.mappingFeedback ?? {}),
+          accepted: false,
+          rejected: false,
+        },
+      },
+    ));
+    return workflow.validation.canGenerateParser
+      ? {
+        ok: true,
+        spec: workflow.validation.spec,
+        validation: workflow.validation,
+        message: workflow.repair.repairNotes.length
+          ? `Created and auto-repaired a deterministic draft mapping. ${workflow.repair.repairNotes.join(" ")}`
+          : "Created and validated a deterministic draft mapping. Review it or generate parser code from it.",
+      }
+      : { ok: false, spec: workflow.validation.spec, validation: workflow.validation, error: workflow.validation.message };
+  }
+
+  function validateActiveMappingSpec(candidate = activeAgentBatch?.mappingSpec) {
+    if (!activeAgentBatch) return { ok: false, error: "Upload an active file batch first." };
+    const workflow = buildMappingWorkflow(activeAgentBatch, candidate, {
+      preview: activeAgentBatch.mappingPreview,
+      deterministicDraft: activeAgentBatch.deterministicDraftMapping,
+      diagnostics: activeAgentBatch.preMappingDiagnostics,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+    });
+    updateBatchMapping(activeAgentBatch.id, mappingPatchFromWorkflow(
+      workflow,
+      workflow.repair.changed ? "repaired" : activeAgentBatch.mappingSource,
+      activeAgentBatch.mappingUserIntent,
+      {
+        mappingRevision: (activeAgentBatch.mappingRevision ?? 0) + (workflow.repair.changed ? 1 : 0),
+        modelRefinedMapping: activeAgentBatch.modelRefinedMapping,
+      },
+    ));
+    return workflow.validation.canGenerateParser
+      ? { ok: true, spec: workflow.validation.spec, validation: workflow.validation, message: `Mapping status: ${workflow.validation.status.replaceAll("_", " ")}.` }
+      : { ok: false, spec: workflow.validation.spec, validation: workflow.validation, error: workflow.validation.message };
+  }
+
+  function applyEditedMappingSpec(jsonText, source = "user edited") {
+    if (!activeAgentBatch) return { ok: false, error: "Upload an active file batch first." };
+    const workflow = buildMappingWorkflow(activeAgentBatch, jsonText, {
+      preview: activeAgentBatch.mappingPreview,
+      deterministicDraft: activeAgentBatch.deterministicDraftMapping,
+      diagnostics: activeAgentBatch.preMappingDiagnostics,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+    });
+    updateBatchMapping(activeAgentBatch.id, mappingPatchFromWorkflow(
+      workflow,
+      workflow.repair.changed ? `${source} + repaired` : source,
+      activeAgentBatch.mappingUserIntent,
+      {
+        mappingRevision: (activeAgentBatch.mappingRevision ?? 0) + 1,
+        modelRefinedMapping: activeAgentBatch.modelRefinedMapping,
+        mappingSpecAccepted: false,
+        mappingFeedback: {
+          ...(activeAgentBatch.mappingFeedback ?? {}),
+          accepted: false,
+          rejected: false,
+          corrected: source === "user edited" ? true : activeAgentBatch.mappingFeedback?.corrected,
+        },
+      },
+    ));
+    return workflow.validation.canGenerateParser
+      ? { ok: true, spec: workflow.validation.spec, validation: workflow.validation, message: "Your edited mapping was auto-repaired where safe, validated, and stored only with this batch." }
+      : { ok: false, spec: workflow.validation.spec, validation: workflow.validation, error: workflow.validation.message };
+  }
+
+  function autoRepairActiveMapping() {
+    if (!activeAgentBatch?.mappingSpec) return { ok: false, error: "There is no active mapping to repair." };
+    return applyEditedMappingSpec(activeAgentBatch.mappingSpec, "auto repaired");
+  }
+
+  function useDeterministicDraftMapping() {
+    if (!activeAgentBatch?.deterministicDraftMapping) return generateDeterministicMapping("Use deterministic draft");
+    const workflow = buildMappingWorkflow(activeAgentBatch, activeAgentBatch.deterministicDraftMapping, {
+      preview: activeAgentBatch.mappingPreview,
+      deterministicDraft: activeAgentBatch.deterministicDraftMapping,
+      diagnostics: activeAgentBatch.preMappingDiagnostics,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+    });
+    updateBatchMapping(activeAgentBatch.id, mappingPatchFromWorkflow(
+      workflow,
+      workflow.repair.changed ? "deterministic repaired" : "deterministic draft",
+      activeAgentBatch.mappingUserIntent,
+      { mappingRevision: (activeAgentBatch.mappingRevision ?? 0) + 1 },
+    ));
+    return workflow.validation.canGenerateParser
+      ? { ok: true, spec: workflow.validation.spec, message: "The deterministic draft is selected after auto-repair and validation." }
+      : { ok: false, error: workflow.validation.message };
+  }
+
+  function useRepairedMapping() {
+    if (!activeAgentBatch?.repairedMapping) return { ok: false, error: "There is no repaired mapping available." };
+    return validateActiveMappingSpec(activeAgentBatch.repairedMapping);
+  }
+
+  function generateParserFromActiveMapping() {
+    const candidate = activeAgentBatch?.repairedMapping ?? activeAgentBatch?.mappingSpec;
+    if (!candidate) return { ok: false, error: "Generate or enter a mapping spec first." };
+    const workflow = buildMappingWorkflow(activeAgentBatch, candidate, {
+      preview: activeAgentBatch.mappingPreview,
+      deterministicDraft: activeAgentBatch.deterministicDraftMapping,
+      diagnostics: activeAgentBatch.preMappingDiagnostics,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+    });
+    if (!workflow.validation.canGenerateParser) return { ok: false, error: workflow.validation.message, validation: workflow.validation };
+    const generated = generateParserFromMappingSpec(workflow.validation.spec);
+    if (!generated.ok) {
+      if (generated.builtinRoute) {
+        return { ok: false, error: generated.error, builtinRoute: generated.builtinRoute };
+      }
+      return generated;
+    }
+    const generatedAt = new Date().toISOString();
+    const mappingRevision = (activeAgentBatch.mappingRevision ?? 0) + (workflow.repair.changed ? 1 : 0);
+    const repairComment = workflow.validation.repairNotes.length
+      ? `// Mapping auto-repair notes:\n${workflow.validation.repairNotes.map(note => `// - ${note}`).join("\n")}\n`
+      : "";
+    const generatedCode = `${repairComment}${generated.code}`;
+    const modelRunId = `mapping-parser-${++starterCounterRef.current}`;
+    const binding = {
+      batchId: activeAgentBatch.id,
+      batchVersion: activeAgentBatch.version ?? 1,
+      parseMode: activeAgentBatch.parseMode,
+      mappingRevision,
+      modelRunId,
+      generatedAt,
+      modelProvider: "deterministic-mapping",
+      modelName: "",
+    };
+    setCustomFiles(activeAgentBatch.files);
+    updateCustomCode(generatedCode, "mapping", binding);
+    setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    setFmt("custom"); setErr("");
+    updateBatchMapping(activeAgentBatch.id, {
+      ...mappingPatchFromWorkflow(workflow, activeAgentBatch.mappingSource, activeAgentBatch.mappingUserIntent, {
+        mappingRevision,
+        modelRefinedMapping: activeAgentBatch.modelRefinedMapping,
+      }),
+      generatedParserFromMapping: generatedCode,
+      selectedMappingForParser: "repairedMapping",
+      parserStatus: "inserted",
+    });
+    setLastModelAssist(current => ({
+      ...(current?.batchId === activeAgentBatch.id ? current : {}),
+      task: "generate_parser_from_mapping",
+      batchId: activeAgentBatch.id,
+      batchVersion: activeAgentBatch.version ?? 1,
+      userIntent: activeAgentBatch.mappingUserIntent ?? "",
+      modelOutput: workflow.validation.spec,
+      validationResult: { passed: true, warnings: workflow.validation.warnings, errors: [] },
+      preview: activeAgentBatch.mappingPreview,
+      parserRunResult: { passed: false, stats: null },
+      userAccepted: Boolean(activeAgentBatch.mappingFeedback?.accepted),
+      localRuntime: { provider: "deterministic-mapping", baseUrlType: "local", model: "" },
+      finalParserInserted: true,
+      fallbackUsed: false,
+      binding,
+      createdAt: generatedAt,
+    }));
+    return {
+      ok: true,
+      code: generatedCode,
+      kind: generated.kind,
+      binding,
+      message: "Parser generated from the validated mapping and inserted into Custom Parser Studio. It has not been run yet.",
+    };
+  }
+
+  function setActiveMappingFeedback(patch) {
+    if (!activeAgentBatch?.mappingSpec) return { ok: false, error: "There is no active mapping spec to review." };
+    const feedback = { ...(activeAgentBatch.mappingFeedback ?? {}), ...patch };
+    updateBatchMapping(activeAgentBatch.id, {
+      mappingFeedback: feedback,
+      mappingSpecAccepted: Boolean(feedback.accepted),
+    });
+    return { ok: true, feedback };
+  }
+
+  function exportActiveMappingSpec() {
+    if (!activeAgentBatch?.mappingSpec) return { ok: false, error: "There is no mapping spec to export." };
+    downloadMappingArtifact(activeAgentBatch.mappingSpec, `${activeAgentBatch.id}-dataset-mapping-spec.json`);
+    return { ok: true };
+  }
+
+  function exportMappingFineTuneExample(includeFullFiles = false) {
+    if (!activeAgentBatch?.mappingSpec) return { ok: false, error: "Generate and validate a mapping spec first." };
+    const example = buildMappingFineTuneExample({
+      batch: activeAgentBatch,
+      preview: activeAgentBatch.mappingPreview ?? mappingPreviewFor(activeAgentBatch),
+      userIntent: activeAgentBatch.mappingUserIntent,
+      mappingSpec: activeAgentBatch.mappingSpec,
+      deterministicDraftMapping: activeAgentBatch.deterministicDraftMapping,
+      modelRefinedMapping: activeAgentBatch.modelRefinedMapping,
+      repairedMapping: activeAgentBatch.repairedMapping,
+      mappingValidation: activeAgentBatch.mappingValidation,
+      selectedMappingForParser: activeAgentBatch.selectedMappingForParser,
+      parserCode: activeAgentBatch.generatedParserFromMapping,
+      parserRunStats: activeAgentBatch.statsSnapshot,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+      feedback: activeAgentBatch.mappingFeedback,
+      includeFullFiles,
+    });
+    updateBatchMapping(activeAgentBatch.id, {
+      fineTuneExamples: [...(activeAgentBatch.fineTuneExamples ?? []), example].slice(-20),
+    });
+    downloadMappingArtifact(example, `${activeAgentBatch.id}-mapping-finetune-example.json`);
+    return { ok: true, includeFullFiles, fileCount: example.input.filePreviews.length };
+  }
+
+  function exportMappingFineTuneJsonl() {
+    const examples = agentFileBatches.flatMap(batch => batch.fineTuneExamples ?? []);
+    if (!examples.length) return { ok: false, error: "Export at least one mapping fine-tuning example first." };
+    downloadMappingArtifact(examples.map(example => JSON.stringify(example)).join("\n"), "hypergraph-mapping-finetune-examples.jsonl", "application/x-ndjson");
+    return { ok: true, count: examples.length };
+  }
+
+  function compareActiveExpectedOutput() {
+    if (!activeAgentBatch?.mappingSpec) return { ok: false, error: "Generate a mapping spec first." };
+    if (!customResult?.hyperedges?.length) return { ok: false, error: "Run the generated parser first so there is an actual result to compare." };
+    const expectedMapping = activeAgentBatch.mappingSpec.files?.find(file => file.role === "validation_expected_output" && file.useAsInput === false);
+    if (!expectedMapping) return { ok: false, error: "The mapping does not identify an expected-output validation file." };
+    const expectedFile = activeAgentBatch.files.find(file => file.name === expectedMapping.fileName);
+    if (!expectedFile) return { ok: false, error: "The mapped expected-output file is no longer in the active batch." };
+    const expectedValue = parseExpectedOutputText(expectedFile.text, expectedFile.name);
+    const comparison = compareWithExpectedOutput(customResult.hyperedges, expectedValue);
+    updateBatchMapping(activeAgentBatch.id, { expectedOutputComparison: comparison });
+    return comparison.ok
+      ? { ok: true, comparison, message: `Compared parser output with ${expectedFile.name}: ${comparison.vertexSetsMatched}/${comparison.vertexSetsTotal} hyperedge vertex sets matched.` }
+      : { ok: false, comparison, error: comparison.warnings.join(" ") };
+  }
+
+  function renameAgentBatch(batchId, label) {
+    const nextLabel = String(label ?? "").trim().slice(0, 80);
+    if (!nextLabel) return { ok: false, error: "Enter a non-empty batch name." };
+    const batch = agentFileBatches.find(item => item.id === batchId);
+    if (!batch) return { ok: false, error: "That batch no longer exists." };
+    setAgentFileBatches(current => current.map(item => item.id === batchId
+      ? { ...item, label: nextLabel, updatedAt: new Date().toISOString() }
+      : item));
+    setBatchVersion(version => version + 1);
+    return { ok: true, batch: { ...batch, label: nextLabel } };
+  }
+
+  function duplicateAgentBatch(batchId) {
+    const source = agentFileBatches.find(item => item.id === batchId);
+    if (!source) return { ok: false, error: "That batch no longer exists." };
+    const batchNumber = ++batchCounterRef.current;
+    const nonce = `duplicate-${Date.now()}-${batchNumber}`;
+    const files = source.files.map((file, index) => ({ ...file, id: `${nonce}-${index}` }));
+    const duplicate = {
+      ...buildAgentBatch(files, `batch-${batchNumber}`, `${source.label} copy`, source.parseMode),
+      status: "active",
+    };
+    setAgentFileBatches(current => [
+      ...current.map(batch => ({ ...batch, status: "inactive" })),
+      duplicate,
+    ]);
+    setActiveBatchId(duplicate.id);
+    setLastTouchedBatchId(duplicate.id);
+    setBatchVersion(version => version + 1);
+    setCustomFiles([]);
+    setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    return { ok: true, batch: duplicate };
+  }
+
+  function deleteAgentBatch(batchId) {
+    const batch = agentFileBatches.find(item => item.id === batchId);
+    if (!batch) return { ok: false, error: "That batch no longer exists." };
+    if (batchId === activeBatchId) return clearAgentFiles();
+    setAgentFileBatches(current => current.filter(item => item.id !== batchId));
+    setBatchVersion(version => version + 1);
+    return { ok: true, removedBatch: batch };
+  }
+
+  function previousAgentBatch() {
+    const activeIndex = agentFileBatches.findIndex(batch => batch.id === activeBatchId);
+    if (activeIndex > 0) return agentFileBatches[activeIndex - 1];
+    if (activeIndex === 0) return null;
+    return agentFileBatches.at(-1) ?? null;
+  }
+
+  async function uploadAgentFiles(rawFiles) {
     try {
-      const result = await runCustomParser(customCode, customFiles);
-      setCustomResult(result.result); setCustomLogs(result.logs ?? []);
-    } catch (e) { setCustomErr(e.message); setCustomLogs(e.logs ?? []); }
+      const uploadNonce = `${Date.now()}-${++uploadNonceRef.current}`;
+      const files = await readUploadedTextFiles(rawFiles, uploadNonce);
+      const batchNumber = ++batchCounterRef.current;
+      const batch = buildAgentBatch(files, `batch-${batchNumber}`, `Batch ${batchNumber}`);
+      const previousBatchId = activeBatchId;
+      setAgentFileBatches(previous => [
+        ...previous.map(item => ({ ...item, status: "inactive" })),
+        batch,
+      ]);
+      setActiveBatchId(batch.id); setLastTouchedBatchId(batch.id);
+      setBatchVersion(version => version + 1);
+      setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+      if (batch.detectedFormat.formatId === "custom") setCustomFiles(files);
+      const names = files.map(file => file.name).join(", ");
+      return {
+        ok: true,
+        count: files.length,
+        names,
+        batch,
+        batchId: batch.id,
+        hadPreviousBatch: Boolean(previousBatchId),
+        previousBatchId,
+        detection: batch.detectedFormat,
+        message: previousBatchId
+          ? `Uploaded ${files.length} new file${files.length === 1 ? "" : "s"} as ${batch.label}, a new dataset batch. Do you want to parse this new batch or add it to the previous batch?`
+          : `Uploaded ${files.length} file${files.length === 1 ? "" : "s"} as ${batch.label}: ${names}.`,
+      };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  function clearAgentFiles() {
+    if (!activeAgentBatch) return { ok: false, error: "There is no active upload batch." };
+    const remaining = agentFileBatches.filter(batch => batch.id !== activeBatchId);
+    const nextActive = remaining.at(-1) ?? null;
+    setAgentFileBatches(remaining.map(batch => ({ ...batch, status: batch.id === nextActive?.id ? "active" : "inactive" })));
+    setActiveBatchId(nextActive?.id ?? null); setLastTouchedBatchId(nextActive?.id ?? null);
+    setBatchVersion(version => version + 1);
+    setCustomFiles(customCodeBinding?.batchId === nextActive?.id ? nextActive.files : []);
+    setCustomResult(null); setCustomErr(""); setCustomLogs([]);
+    setCustomResultId(null);
+    return { ok: true, remaining: nextActive?.files.length ?? 0, activeBatch: nextActive };
+  }
+
+  function clearAllAgentBatches() {
+    setAgentFileBatches([]); setActiveBatchId(null); setLastTouchedBatchId(null);
+    setBatchVersion(version => version + 1);
+    setCustomFiles([]); setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    return { ok: true };
+  }
+
+  function setActiveAgentBatch(batchId) {
+    const batch = agentFileBatches.find(item => item.id === batchId);
+    if (!batch) return { ok: false, error: "That upload batch no longer exists." };
+    setAgentFileBatches(previous => previous.map(item => ({ ...item, status: item.id === batchId ? "active" : "inactive" })));
+    setActiveBatchId(batchId); setLastTouchedBatchId(batchId);
+    setBatchVersion(version => version + 1);
+    setCustomFiles(customCodeBinding?.batchId === batchId ? batch.files : []);
+    setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    return { ok: true, batch };
+  }
+
+  function viewPreviousAgentBatch() {
+    const previous = previousAgentBatch();
+    return previous ? setActiveAgentBatch(previous.id) : { ok: false, error: "There is no previous upload batch." };
+  }
+
+  function clearPreviousAgentBatch() {
+    const previous = previousAgentBatch();
+    if (!previous) return { ok: false, error: "There is no previous upload batch." };
+    setAgentFileBatches(current => current.filter(batch => batch.id !== previous.id));
+    setBatchVersion(version => version + 1);
+    return { ok: true, removedBatch: previous };
+  }
+
+  function addActiveFilesToPreviousBatch() {
+    const previous = previousAgentBatch();
+    if (!previous || !activeAgentBatch) return { ok: false, error: "A previous and active batch are both required." };
+    const merged = {
+      ...buildAgentBatch(
+        [...previous.files, ...activeAgentBatch.files],
+        previous.id,
+        previous.label,
+        "unknown",
+      ),
+      version: (previous.version ?? 1) + 1,
+      createdAt: previous.createdAt,
+      modelRuns: previous.modelRuns ?? [],
+    };
+    const currentId = activeAgentBatch.id;
+    setAgentFileBatches(current => current
+      .filter(batch => batch.id !== currentId)
+      .map(batch => batch.id === previous.id ? merged : { ...batch, status: "inactive" }));
+    setActiveBatchId(previous.id); setLastTouchedBatchId(previous.id);
+    setBatchVersion(version => version + 1);
+    setCustomFiles([]); setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    return { ok: true, batch: merged };
+  }
+
+  function setAgentBatchParseMode(mode) {
+    if (!activeAgentBatch) return { ok: false, error: "There is no active upload batch." };
+    if (!["unknown", "together", "separate"].includes(mode)) return { ok: false, error: "Unsupported parse mode." };
+    const updated = {
+      ...activeAgentBatch,
+      parseMode: mode,
+      ...(activeAgentBatch.mappingSpec ? {
+        mappingSpecStatus: "invalid",
+        mappingSpecValidationErrors: [`Batch parse mode changed to ${mode}. Update and validate the mapping before generating a new parser.`],
+      } : {}),
+      version: (activeAgentBatch.version ?? 1) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    setAgentFileBatches(current => current.map(batch => batch.id === updated.id ? updated : batch));
+    setLastTouchedBatchId(updated.id); setBatchVersion(version => version + 1);
+    setCustomResult(null); setCustomResultId(null);
+    return { ok: true, batch: updated };
+  }
+
+  function removeAgentFile(fileId) {
+    const next = agentFiles.filter(file => file.id !== fileId);
+    if (!next.length) return clearAgentFiles();
+    const updated = {
+      ...buildAgentBatch(next, activeAgentBatch.id, activeAgentBatch.label, next.length === 1 ? "together" : activeAgentBatch.parseMode),
+      version: (activeAgentBatch.version ?? 1) + 1,
+      createdAt: activeAgentBatch.createdAt,
+      modelRuns: activeAgentBatch.modelRuns ?? [],
+      modelStatus: activeAgentBatch.modelStatus ?? "none",
+      parserStatus: activeAgentBatch.parserStatus ?? "none",
+      statsSnapshot: activeAgentBatch.statsSnapshot ?? null,
+    };
+    setAgentFileBatches(current => current.map(batch => batch.id === updated.id ? updated : batch));
+    setLastTouchedBatchId(updated.id); setBatchVersion(version => version + 1);
+    setCustomFiles(current => current.filter(file => file.id !== fileId));
+    setCustomResult(null); setCustomResultId(null);
+    return { ok: true, remaining: next.length, detection: updated.detectedFormat, batch: updated };
+  }
+
+  function autoDetectAgentFiles() {
+    if (!agentFiles.length) return { ok: false, error: "Upload at least one file first." };
+    const analysis = analyzeUploadBatch(agentFiles, autoDetect);
+    const detection = analysis.detectedFormat;
+    const updated = {
+      ...activeAgentBatch,
+      ...analysis,
+      detectedFormat: detection,
+      version: (activeAgentBatch.version ?? 1) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    setAgentFileBatches(current => current.map(batch => batch.id === updated.id ? updated : batch));
+    setBatchVersion(version => version + 1);
+    if (!detection.formatId) return { ok: false, error: detection.reason, detection };
+    const staged = stageAgentFiles(agentFiles, detection.formatId);
+    return { ...staged, detection };
+  }
+
+  function routeAgentFiles(targetFormat) {
+    const staged = stageAgentFiles(agentFiles, targetFormat);
+    if (!staged.ok) return staged;
+    const details = getFormatDetails(targetFormat);
+    const detection = {
+      formatId: targetFormat,
+      routeId: details?.routeId ?? null,
+      label: staged.label,
+      confidence: "user-selected",
+      reason: `You selected the ${staged.label} route for the attached file${agentFiles.length === 1 ? "" : "s"}.`,
+    };
+    const updated = {
+      ...activeAgentBatch,
+      detectedFormat: detection,
+      version: (activeAgentBatch.version ?? 1) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    setAgentFileBatches(current => current.map(batch => batch.id === updated.id ? updated : batch));
+    setBatchVersion(version => version + 1);
+    return { ...staged, detection };
+  }
+
+  function useAgentFilesWithCustomParser() {
+    return routeAgentFiles("custom");
+  }
+
+  function prepareCustomParserForActiveBatch() {
+    if (!activeAgentBatch) return { ok: false, error: "Upload files first." };
+    if (agentFiles.length > 1 && activeAgentBatch.parseMode === "unknown") {
+      return { ok: false, error: "Confirm whether these files should be parsed together or separately first." };
+    }
+    const generatedAt = new Date().toISOString();
+    const modelRunId = `starter-${++starterCounterRef.current}`;
+    const binding = {
+      batchId: activeAgentBatch.id,
+      batchVersion: activeAgentBatch.version ?? 1,
+      parseMode: activeAgentBatch.parseMode,
+      modelRunId,
+      generatedAt,
+      modelProvider: "deterministic",
+      modelName: "",
+    };
+    setCustomFiles(agentFiles);
+    updateCustomCode(buildBatchCustomParserTemplate(activeAgentBatch), "deterministic", binding);
+    setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+    setFmt("custom"); setErr("");
+    updateBatchParserStatus(activeAgentBatch.id, "inserted");
+    setLastModelAssist(current => ({
+      task: "deterministic_starter",
+      batchId: activeAgentBatch.id,
+      batchVersion: activeAgentBatch.version ?? 1,
+      userIntent: "Generate deterministic starter parser",
+      modelOutput: null,
+      validationResult: { passed: true, warnings: ["Deterministic starter requires user review and column adjustments."] },
+      preview: current?.batchId === activeAgentBatch.id ? current.preview : null,
+      modelAttempts: current?.batchId === activeAgentBatch.id ? current.modelAttempts ?? [] : [],
+      parserRunResult: { passed: false, stats: null },
+      userAccepted: false,
+      localRuntime: { provider: "deterministic", baseUrlType: "local", model: "" },
+      finalParserInserted: true,
+      fallbackUsed: true,
+      createdAt: generatedAt,
+    }));
+    return {
+      ok: true,
+      formatId: "custom",
+      mode: activeAgentBatch.parseMode,
+      binding,
+      message: activeAgentBatch.parseMode === "separate"
+        ? "Generated a separate-file starter. The dashboard displays one active graph at a time, so select one file per run."
+        : "Generated a deterministic combined starter for the active batch. It is commented, safe, and has not been run.",
+    };
+  }
+
+  async function parseAgentFiles(targetFormat) {
+    if (!agentFiles.length) return { ok: false, error: "Upload at least one file first." };
+    if (activeAgentBatch.metadataOnly) return { ok: false, error: "This looks like metadata only. I need an edge, incidence, or hyperedge membership file to build a graph." };
+    if (agentFiles.length > 1 && activeAgentBatch.parseMode === "unknown" && agentDetection?.formatId !== "cornell") {
+      return { ok: false, error: "Confirm whether the active files should be parsed together or separately first." };
+    }
+    if (activeAgentBatch.parseMode === "separate") {
+      return { ok: false, error: "The dashboard displays one active graph at a time. Choose one file or parse the batch together as a temporal dataset." };
+    }
+    const detection = agentDetection ?? detectUploadedFiles(agentFiles, autoDetect);
+    const formatToUse = targetFormat || detection.formatId;
+    if (!formatToUse) return { ok: false, error: detection.reason };
+    if (formatToUse === "custom") return { ok: false, error: "Use Custom Parser, then run its code with confirmation." };
+    const staged = stageAgentFiles(agentFiles, formatToUse);
+    if (!staged.ok) return staged;
+    const result = await parseAndCommit(formatToUse, payloadForAgentFiles(agentFiles, formatToUse), { preserveOnError: true });
+    if (!result.ok) return result;
+    const suspiciousWarnings = findSuspiciousOutputWarnings(result.parsedHyperedges, activeAgentBatch);
+    if (suspiciousWarnings.length) setWarnings(current => [...current, ...suspiciousWarnings]);
+    const statsSnapshot = {
+      vertices: result.vertexCount,
+      hyperedges: result.hyperedgeCount,
+      incidences: result.incidenceCount,
+    };
+    setAgentFileBatches(current => current.map(batch => batch.id === activeAgentBatch.id
+      ? { ...batch, statsSnapshot, updatedAt: new Date().toISOString() }
+      : batch));
+    const safeResult = { ...result };
+    delete safeResult.parsedHyperedges;
+    return { ...safeResult, suspiciousWarnings };
+  }
+
+  function updateLocalModelSettings(patch) {
+    setLocalModelConfig(current => {
+      const providerChanged = patch.provider !== undefined && patch.provider !== current.provider;
+      const nextProvider = patch.provider ?? current.provider;
+      const next = {
+        ...current,
+        ...patch,
+        provider: nextProvider,
+      };
+      if (providerChanged && patch.baseUrl === undefined) next.baseUrl = defaultBaseUrlForProvider(nextProvider);
+      if (providerChanged
+        && nextProvider === "ollama"
+        && patch.model === undefined
+        && isEmptyOrPlaceholderModel(current.model)) {
+        next.model = RECOMMENDED_OLLAMA_MODEL;
+      }
+      next.temperature = Math.max(0, Math.min(1, Number(next.temperature ?? 0.1)));
+      next.timeoutMs = Math.max(1000, Math.min(120000, Number(next.timeoutMs ?? 60000)));
+      next.maxPreviewFiles = Math.max(1, Math.min(10, Number(next.maxPreviewFiles ?? 10)));
+      next.maxPreviewLinesPerFile = Math.max(1, Math.min(50, Number(next.maxPreviewLinesPerFile ?? 50)));
+      return next;
+    });
+    setLocalModelStatus("disconnected");
+    if (patch.provider === "none") {
+      setLocalModelMessage(LOCAL_MODEL_DISABLED_MESSAGE);
+    } else if (patch.provider === "ollama") {
+      setLocalModelMessage(`Ollama selected. Start the external runtime and ensure ${RECOMMENDED_OLLAMA_MODEL} (or your chosen model) is pulled, then test the connection.`);
+    } else if (patch.provider === "llama-cpp") {
+      setLocalModelMessage("llama.cpp selected. Start llama-server with a GGUF model, enter its served model name, then test the connection.");
+    } else {
+      setLocalModelMessage("Settings changed. Start the external local runtime, then test the connection.");
+    }
+    setLocalModelModels([]);
+    return { ok: true };
+  }
+
+  function effectiveLocalModelConfig(overrides = {}) {
+    const provider = overrides.provider ?? localModelConfig.provider;
+    const providerChanged = provider !== localModelConfig.provider;
+    let model = overrides.model ?? localModelConfig.model;
+    if (providerChanged && provider === "ollama" && isEmptyOrPlaceholderModel(model)) {
+      model = RECOMMENDED_OLLAMA_MODEL;
+    }
+    return {
+      ...localModelConfig,
+      ...overrides,
+      provider,
+      model,
+      baseUrl: overrides.baseUrl ?? (providerChanged ? defaultBaseUrlForProvider(provider) : localModelConfig.baseUrl),
+    };
+  }
+
+  async function testConfiguredLocalModel(overrides = {}) {
+    const effective = effectiveLocalModelConfig(overrides);
+    if (Object.keys(overrides).length) setLocalModelConfig(effective);
+    setLocalModelBusy(true);
+    setLocalModelStatus("connecting");
+    setLocalModelMessage("Testing local connection…");
+    try {
+      const result = await testLocalModelConnection(effective);
+      setLocalModelStatus("connected");
+      setLocalModelMessage(result.message);
+      setLocalModelModels(result.models);
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLocalModelStatus("error");
+      setLocalModelMessage(message);
+      return { ok: false, error: message };
+    } finally {
+      setLocalModelBusy(false);
+    }
+  }
+
+  async function listConfiguredLocalModels(overrides = {}) {
+    const effective = effectiveLocalModelConfig(overrides);
+    if (Object.keys(overrides).length) setLocalModelConfig(effective);
+    setLocalModelBusy(true);
+    try {
+      const result = await listLocalModels(effective, { details: true });
+      setLocalModelModels(result.models);
+      setLocalModelStatus("connected");
+      const message = result.listingAvailable
+        ? `Found ${result.models.length} local model${result.models.length === 1 ? "" : "s"}.`
+        : result.message;
+      setLocalModelMessage(message);
+      return { ok: true, ...result, message };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLocalModelStatus("error");
+      setLocalModelMessage(message);
+      return { ok: false, error: message };
+    } finally {
+      setLocalModelBusy(false);
+    }
+  }
+
+  async function runMappingSpecAssist(userIntent = "", repair = false) {
+    if (!activeAgentBatch) return { ok: false, error: "Upload an active file batch first." };
+    const batchSnapshot = activeAgentBatch;
+    const versionSnapshot = batchSnapshot.version ?? 1;
+    const task = repair ? "repair_mapping_spec" : "generate_mapping_spec";
+    const modelRunId = `mapping-run-${++modelRunCounterRef.current}`;
+    const generatedAt = new Date().toISOString();
+    const previewLimits = {
+      maxPreviewFiles: localModelConfig.maxPreviewFiles,
+      maxPreviewLinesPerFile: localModelConfig.maxPreviewLinesPerFile,
+    };
+    const preview = buildSafeModelPreview(batchSnapshot, previewLimits);
+    const preMapping = buildDeterministicPreMapping(batchSnapshot, preview);
+    const draftWorkflow = buildMappingWorkflow(batchSnapshot, preMapping.spec, {
+      preview,
+      deterministicDraft: preMapping.spec,
+      diagnostics: preMapping.diagnostics,
+      expectedOutputComparison: batchSnapshot.expectedOutputComparison,
+    });
+    const saveDraftFallback = (reason, validationErrors = []) => {
+      updateBatchMapping(batchSnapshot.id, mappingPatchFromWorkflow(
+        draftWorkflow,
+        draftWorkflow.repair.changed ? "deterministic repaired" : "deterministic draft",
+        userIntent,
+        {
+          mappingRevision: (batchSnapshot.mappingRevision ?? 0) + 1,
+          modelRefinedMapping: null,
+          mappingSpecAccepted: false,
+          generatedParserFromMapping: "",
+          expectedOutputComparison: null,
+        },
+      ));
+      if (!draftWorkflow.validation.canGenerateParser) {
+        return { ok: false, error: `${reason} The deterministic draft is also invalid. ${draftWorkflow.validation.message}`, validationErrors };
+      }
+      return {
+        ok: true,
+        task,
+        data: draftWorkflow.validation.spec,
+        mappingSpec: draftWorkflow.validation.spec,
+        mappingOnly: true,
+        insertedParser: false,
+        fallbackUsed: true,
+        batchLabel: batchSnapshot.label,
+        repairAttempts: 0,
+        message: `The local model could not refine the mapping, but the deterministic draft mapping is valid after auto-repair. ${reason}`,
+      };
+    };
+
+    if (localModelConfig.provider === "none") return saveDraftFallback(LOCAL_MODEL_DISABLED_MESSAGE);
+    if (!localModelConfig.model.trim()) return saveDraftFallback("No local model name is selected.");
+    if (localModelStatus !== "connected") return saveDraftFallback("The local model connection is not ready.");
+    if (repair && !batchSnapshot.mappingSpec) return saveDraftFallback("There was no prior model mapping to repair.");
+
+    let request = null;
+    setLocalModelBusy(true);
+    setLocalModelMessage(`Refining the deterministic DatasetMappingSpec for ${batchSnapshot.label} with schema enforcement…`);
+    try {
+      request = buildLocalModelRequest(task, {
+        batch: batchSnapshot,
+        userIntent,
+        mappingSpec: repair ? batchSnapshot.mappingSpec : null,
+        deterministicDraftMapping: preMapping.spec,
+        preMappingDiagnostics: preMapping.diagnostics,
+        previewLimits,
+      });
+      const result = await generateValidatedModelResponse({
+        config: localModelConfig,
+        request,
+        expectedTask: task,
+        expectedParseMode: batchSnapshot.parseMode,
+        activeFileNames: batchSnapshot.files.map(file => file.name),
+        validate: raw => {
+          const autoRepair = autoRepairMappingSpec(raw, {
+            batch: batchSnapshot,
+            preview: request.preview,
+            deterministicDraft: preMapping.spec,
+            diagnostics: preMapping.diagnostics,
+          });
+          if (!autoRepair.originalSpec) {
+            return {
+              ok: false,
+              data: null,
+              errors: ["Model response did not contain a DatasetMappingSpec JSON object."],
+              message: "The model response could not be extracted as mapping JSON.",
+            };
+          }
+          const validation = validateMappingWithSeverity(autoRepair.spec, {
+            batch: batchSnapshot,
+            preview: request.preview,
+            repairNotes: autoRepair.repairNotes,
+            autoRepairWarnings: autoRepair.warnings,
+            expectedOutputComparison: batchSnapshot.expectedOutputComparison,
+          });
+          return {
+            ok: validation.canGenerateParser,
+            data: validation.spec,
+            errors: [...validation.fatalErrors, ...validation.repairableErrors],
+            message: validation.message,
+            modelRefinedSpec: autoRepair.originalSpec,
+            repairNotes: autoRepair.repairNotes,
+            severity: validation,
+          };
+        },
+      });
+      const validationErrors = result.validation?.errors ?? [];
+      setModelDebug({
+        batchId: batchSnapshot.id,
+        batchVersion: versionSnapshot,
+        task,
+        modelRunId,
+        modelProvider: localModelConfig.provider,
+        modelName: localModelConfig.model,
+        promptSummary: {
+          filesIncluded: request.preview.files.length,
+          promptChars: result.request?.promptChars ?? request.promptChars,
+          previewIsPartial: request.previewIsPartial,
+          mappingOnly: true,
+          deterministicDraftIncluded: true,
+          validationFiles: preMapping.diagnostics.validationFiles.map(file => file.fileName),
+          sharedKeys: preMapping.diagnostics.sharedKeys,
+        },
+        lastRawResponse: rawResponsePreview(result.rawResponse),
+        parsedJsonPreview: result.data,
+        validationErrors,
+        repairAttempts: result.repairAttempts,
+        attempts: result.attempts,
+      });
+      if (!result.ok) {
+        recordBatchModelRun(batchSnapshot.id, {
+          id: modelRunId,
+          task,
+          provider: localModelConfig.provider,
+          model: localModelConfig.model,
+          status: "failed",
+          createdAt: generatedAt,
+          summary: result.error,
+          validationErrors,
+          parserInserted: false,
+        });
+        setLocalModelStatus("error");
+        setLocalModelMessage("The model refinement failed; the deterministic draft remains available.");
+        return { ...saveDraftFallback(result.error, validationErrors), repairAttempts: result.repairAttempts, offerFallback: true };
+      }
+      if (activeBatchRef.current.id !== batchSnapshot.id || activeBatchRef.current.version !== versionSnapshot) {
+        return { ok: false, error: "The active batch changed while the local model was working. I discarded the response." };
+      }
+      const spec = result.data;
+      const severity = result.validation?.severity ?? validateMappingWithSeverity(spec, {
+        batch: batchSnapshot,
+        preview: request.preview,
+        repairNotes: result.validation?.repairNotes ?? [],
+      });
+      const refinedWorkflow = {
+        preview: request.preview,
+        preMapping,
+        repair: {
+          spec,
+          originalSpec: result.validation?.modelRefinedSpec ?? spec,
+          repairNotes: result.validation?.repairNotes ?? [],
+          warnings: [],
+          changed: Boolean(result.validation?.repairNotes?.length),
+        },
+        validation: severity,
+      };
+      updateBatchMapping(batchSnapshot.id, mappingPatchFromWorkflow(
+        refinedWorkflow,
+        severity.repairNotes.length ? "model refined + repaired" : "model refined",
+        userIntent,
+        {
+          mappingRevision: (batchSnapshot.mappingRevision ?? 0) + 1,
+          modelRefinedMapping: result.validation?.modelRefinedSpec ?? spec,
+          mappingSpecAccepted: false,
+          generatedParserFromMapping: "",
+          expectedOutputComparison: null,
+          mappingFeedback: {
+            accepted: false,
+            rejected: false,
+            corrected: false,
+            parserWorked: null,
+            notes: "",
+          },
+        },
+      ));
+      const assist = {
+        task,
+        batchId: batchSnapshot.id,
+        batchVersion: versionSnapshot,
+        modelRunId,
+        modelProvider: localModelConfig.provider,
+        modelName: localModelConfig.model,
+        userIntent,
+        modelOutput: spec,
+        validationResult: { passed: true, warnings: severity.warnings, errors: [] },
+        preview: request.preview,
+        modelAttempts: result.attempts,
+        parserRunResult: { passed: false, stats: null },
+        userAccepted: false,
+        localRuntime: { provider: localModelConfig.provider, baseUrlType: "local", model: localModelConfig.model },
+        finalParserInserted: false,
+        fallbackUsed: false,
+        createdAt: generatedAt,
+      };
+      setLastModelAssist(assist);
+      recordBatchModelRun(batchSnapshot.id, {
+        id: modelRunId,
+        task,
+        provider: localModelConfig.provider,
+        model: localModelConfig.model,
+        status: result.repairAttempts > 0 || severity.repairNotes.length ? "repaired" : "generated",
+        createdAt: generatedAt,
+        summary: spec.summary,
+        validationErrors: [],
+        parserInserted: false,
+      });
+      setLocalModelStatus("connected");
+      setLocalModelMessage(`The deterministic draft was refined, auto-repaired, and validated for ${batchSnapshot.label}.`);
+      return {
+        ok: true,
+        task,
+        data: spec,
+        mappingSpec: spec,
+        mappingOnly: true,
+        insertedParser: false,
+        batchLabel: batchSnapshot.label,
+        repairAttempts: result.repairAttempts,
+        message: severity.repairNotes.length
+          ? `I created a deterministic draft first, refined it with the local model, and auto-repaired the result. ${severity.repairNotes.join(" ")}`
+          : "I created a deterministic draft mapping first and used the local model only to refine it. You can review it or generate parser code from it.",
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setLocalModelStatus("error");
+      setLocalModelMessage("The model refinement failed; the deterministic draft remains available.");
+      recordBatchModelRun(batchSnapshot.id, {
+        id: modelRunId,
+        task,
+        provider: localModelConfig.provider,
+        model: localModelConfig.model,
+        status: "failed",
+        createdAt: generatedAt,
+        summary: message,
+        validationErrors: [message],
+        parserInserted: false,
+      });
+      return { ...saveDraftFallback(message, [message]), offerFallback: true };
+    } finally {
+      setLocalModelBusy(false);
+    }
+  }
+
+  async function runLocalModelAssist(task, userIntent = "") {
+    if (task === "generate_custom_parser" || task === "generate_mapping_spec") {
+      return runMappingSpecAssist(userIntent, false);
+    }
+    if (task === "repair_mapping_spec") return runMappingSpecAssist(userIntent, true);
+    if (!activeAgentBatch) return { ok: false, error: "Upload an active file batch first." };
+    if (localModelConfig.provider === "none") return { ok: false, error: LOCAL_MODEL_DISABLED_MESSAGE };
+    if (!localModelConfig.model.trim()) {
+      return {
+        ok: false,
+        error: localModelConfig.provider === "llama-cpp"
+          ? "Please enter the local model name served by llama.cpp before generating parser code."
+          : "Enter or select a local model name first.",
+      };
+    }
+    if (localModelStatus !== "connected") return { ok: false, error: "Test the local model connection before requesting model assistance." };
+    if (["generate_custom_parser", "repair_custom_parser"].includes(task)
+      && agentFiles.length > 1
+      && activeAgentBatch.parseMode === "unknown") {
+      return { ok: false, error: "Choose whether the active files should be parsed together or separately first." };
+    }
+    if (task === "generate_custom_parser" && activeAgentBatch.parseMode === "separate" && agentFiles.length > 1) {
+      return { ok: false, error: "This batch is set to separate datasets. The dashboard visualizes one active graph at a time. Put each file in its own batch or activate one file before generating a parser." };
+    }
+    if (task === "repair_custom_parser" && !customCode.trim()) return { ok: false, error: "There is no current parser code to repair." };
+    if (task === "repair_custom_parser" && !customErr.trim()) return { ok: false, error: "There is no latest custom parser error to repair." };
+
+    const batchSnapshot = activeAgentBatch;
+    const versionSnapshot = batchSnapshot.version ?? 1;
+    const modelRunId = `model-run-${++modelRunCounterRef.current}`;
+    const generatedAt = new Date().toISOString();
+    const modelIdentity = {
+      batchId: batchSnapshot.id,
+      batchVersion: versionSnapshot,
+      parseMode: batchSnapshot.parseMode,
+      modelRunId,
+      generatedAt,
+      modelProvider: localModelConfig.provider,
+      modelName: localModelConfig.model,
+    };
+    const activeFileNames = batchSnapshot.files.map(file => file.name);
+    const previewLimits = {
+      maxPreviewFiles: localModelConfig.maxPreviewFiles,
+      maxPreviewLinesPerFile: localModelConfig.maxPreviewLinesPerFile,
+    };
+    const allAttempts = [];
+    let roleAnalysis = null;
+    let finalRequest = null;
+    setLocalModelBusy(true);
+    setLocalModelMessage(`Running ${task.replaceAll("_", " ")} with schema enforcement and active-batch previews…`);
+    try {
+      if (task === "generate_custom_parser") {
+        const analysisRequest = buildLocalModelRequest("analyze_file_roles", {
+          batch: batchSnapshot,
+          userIntent,
+          previewLimits,
+        });
+        const analysisResult = await generateValidatedModelResponse({
+          config: localModelConfig,
+          request: analysisRequest,
+          expectedTask: "analyze_file_roles",
+          expectedParseMode: batchSnapshot.parseMode,
+          activeFileNames,
+        });
+        allAttempts.push(...analysisResult.attempts);
+        finalRequest = analysisResult.request;
+        if (!analysisResult.ok) {
+          const validationErrors = analysisResult.validation?.errors ?? [];
+          setModelDebug({
+            ...modelIdentity,
+            task: "analyze_file_roles",
+            batchId: batchSnapshot.id,
+            batchVersion: versionSnapshot,
+            promptSummary: {
+              filesIncluded: analysisRequest.preview.files.length,
+              promptChars: analysisRequest.promptChars,
+              previewIsPartial: analysisRequest.previewIsPartial,
+            },
+            lastRawResponse: rawResponsePreview(analysisResult.rawResponse),
+            parsedJsonPreview: analysisResult.data,
+            validationErrors,
+            repairAttempts: analysisResult.repairAttempts,
+            attempts: allAttempts,
+          });
+          recordBatchModelRun(batchSnapshot.id, {
+            id: modelRunId,
+            task,
+            provider: localModelConfig.provider,
+            model: localModelConfig.model,
+            status: "failed",
+            createdAt: generatedAt,
+            summary: analysisResult.error,
+            validationErrors,
+            parserInserted: false,
+          });
+          setLocalModelStatus("error");
+          setLocalModelMessage(analysisResult.error);
+          setLastModelAssist({
+            ...modelIdentity,
+            task,
+            batchId: batchSnapshot.id,
+            batchVersion: versionSnapshot,
+            userIntent,
+            modelOutput: null,
+            validationResult: { passed: false, warnings: [], errors: validationErrors },
+            preview: analysisRequest.preview,
+            modelAttempts: allAttempts,
+            parserRunResult: { passed: false, stats: null },
+            userAccepted: false,
+            localRuntime: { provider: localModelConfig.provider, baseUrlType: "local", model: localModelConfig.model },
+            finalParserInserted: false,
+            fallbackUsed: false,
+            createdAt: generatedAt,
+          });
+          return {
+            ok: false,
+            error: analysisResult.error,
+            validationErrors,
+            repairAttempts: analysisResult.repairAttempts,
+            offerFallback: true,
+          };
+        }
+        roleAnalysis = analysisResult.data;
+        setLocalModelMessage(`File-role analysis validated for ${batchSnapshot.label}. Generating parser code with the confirmed ${batchSnapshot.parseMode} mode…`);
+      }
+
+      if (activeBatchRef.current.id !== batchSnapshot.id || activeBatchRef.current.version !== versionSnapshot) {
+        return { ok: false, error: "The active batch changed while the local model was working. I discarded the response." };
+      }
+
+      const request = buildLocalModelRequest(task, {
+        batch: batchSnapshot,
+        currentParserCode: customCode,
+        parserError: customErr,
+        parserSource: customCodeSource,
+        userIntent,
+        previewLimits,
+        fileRoleAnalysis: roleAnalysis,
+      });
+      const result = await generateValidatedModelResponse({
+        config: localModelConfig,
+        request,
+        expectedTask: task,
+        expectedParseMode: batchSnapshot.parseMode,
+        activeFileNames,
+      });
+      allAttempts.push(...result.attempts);
+      finalRequest = result.request;
+      const validationErrors = result.validation?.errors ?? [];
+      setModelDebug({
+        ...modelIdentity,
+        task,
+        batchId: batchSnapshot.id,
+        batchVersion: versionSnapshot,
+        promptSummary: {
+          filesIncluded: request.preview.files.length,
+          promptChars: finalRequest?.promptChars ?? request.promptChars,
+          previewIsPartial: request.previewIsPartial,
+          twoStepAnalysis: Boolean(roleAnalysis),
+        },
+        lastRawResponse: rawResponsePreview(result.rawResponse),
+        parsedJsonPreview: result.data,
+        validationErrors,
+        repairAttempts: result.repairAttempts,
+        attempts: allAttempts,
+        roleAnalysis,
+      });
+      if (!result.ok) {
+        recordBatchModelRun(batchSnapshot.id, {
+          id: modelRunId,
+          task,
+          provider: localModelConfig.provider,
+          model: localModelConfig.model,
+          status: "failed",
+          createdAt: generatedAt,
+          summary: result.error,
+          validationErrors,
+          parserInserted: false,
+        });
+        setLocalModelStatus("error");
+        setLocalModelMessage(result.error);
+        setLastModelAssist({
+          ...modelIdentity,
+          task,
+          batchId: batchSnapshot.id,
+          batchVersion: versionSnapshot,
+          userIntent,
+          modelOutput: result.data,
+          validationResult: { passed: false, warnings: [], errors: validationErrors },
+          preview: request.preview,
+          modelAttempts: allAttempts,
+          parserRunResult: { passed: false, stats: null },
+          userAccepted: false,
+          localRuntime: { provider: localModelConfig.provider, baseUrlType: "local", model: localModelConfig.model },
+          finalParserInserted: false,
+          fallbackUsed: false,
+          createdAt: generatedAt,
+        });
+        return {
+          ok: false,
+          error: result.error,
+          validationErrors,
+          repairAttempts: result.repairAttempts,
+          offerFallback: true,
+        };
+      }
+      if (activeBatchRef.current.id !== batchSnapshot.id || activeBatchRef.current.version !== versionSnapshot) {
+        return { ok: false, error: "The active batch changed while the local model was working. I discarded the response." };
+      }
+
+      const data = result.data;
+      const insertsParser = task === "generate_custom_parser" || task === "repair_custom_parser";
+      const binding = modelIdentity;
+      if (insertsParser) {
+        setCustomFiles(batchSnapshot.files);
+        updateCustomCode(data.parserCode, "model", binding);
+        setCustomResult(null); setCustomResultId(null); setCustomErr(""); setCustomLogs([]);
+        setFmt("custom"); setErr("");
+      }
+      const assist = {
+        ...modelIdentity,
+        task,
+        batchId: batchSnapshot.id,
+        batchVersion: versionSnapshot,
+        userIntent,
+        modelOutput: data,
+        validationResult: { passed: true, warnings: data.warnings ?? [], errors: [] },
+        preview: request.preview,
+        promptChars: finalRequest?.promptChars ?? request.promptChars,
+        previewIsPartial: request.previewIsPartial,
+        roleAnalysis,
+        modelAttempts: allAttempts,
+        parserRunResult: { passed: false, stats: null },
+        userAccepted: false,
+        localRuntime: {
+          provider: localModelConfig.provider,
+          baseUrlType: "local",
+          model: localModelConfig.model,
+        },
+        finalParserInserted: insertsParser,
+        fallbackUsed: false,
+        binding,
+        createdAt: generatedAt,
+      };
+      setLastModelAssist(assist);
+      recordBatchModelRun(batchSnapshot.id, {
+        id: modelRunId,
+        task,
+        provider: localModelConfig.provider,
+        model: localModelConfig.model,
+        status: result.repairAttempts > 0 || allAttempts.some(attempt => attempt.repaired) ? "repaired" : "generated",
+        createdAt: generatedAt,
+        summary: data.summary,
+        validationErrors: [],
+        parserInserted: insertsParser,
+      });
+      setLocalModelStatus("connected");
+      setLocalModelMessage(`Local model returned a valid ${task.replaceAll("_", " ")} response for ${batchSnapshot.label}.`);
+      return {
+        ok: true,
+        task,
+        data,
+        roleAnalysis,
+        batchLabel: batchSnapshot.label,
+        binding,
+        insertedParser: insertsParser,
+        promptChars: finalRequest?.promptChars ?? request.promptChars,
+        previewIsPartial: request.previewIsPartial,
+        repairAttempts: allAttempts.filter(attempt => attempt.repaired).length,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      recordBatchModelRun(batchSnapshot.id, {
+        id: modelRunId,
+        task,
+        provider: localModelConfig.provider,
+        model: localModelConfig.model,
+        status: "failed",
+        createdAt: generatedAt,
+        summary: message,
+        validationErrors: [message],
+        parserInserted: false,
+      });
+      setModelDebug({
+        ...modelIdentity,
+        task,
+        batchId: batchSnapshot.id,
+        batchVersion: versionSnapshot,
+        promptSummary: finalRequest ? { promptChars: finalRequest.promptChars } : null,
+        lastRawResponse: "",
+        parsedJsonPreview: null,
+        validationErrors: [message],
+        repairAttempts: allAttempts.filter(attempt => attempt.repaired).length,
+        attempts: allAttempts,
+        roleAnalysis,
+      });
+      setLocalModelStatus("error");
+      setLocalModelMessage(message);
+      return { ok: false, error: message, offerFallback: true };
+    } finally {
+      setLocalModelBusy(false);
+    }
+  }
+
+  function exportParserTrainingExample(includeFullFiles = false) {
+    if (!lastModelAssist) return { ok: false, error: "Generate or analyze a valid local-model response first." };
+    if (!activeAgentBatch || activeAgentBatch.id !== lastModelAssist.batchId) {
+      return { ok: false, error: "Reactivate the batch used for the latest model response before exporting its training example." };
+    }
+    const example = buildParserTrainingExample({
+      batch: activeAgentBatch,
+      preview: lastModelAssist.preview,
+      userIntent: lastModelAssist.userIntent,
+      modelOutput: lastModelAssist.modelOutput,
+      validationResult: lastModelAssist.validationResult,
+      parserRunResult: lastModelAssist.parserRunResult,
+      userAccepted: lastModelAssist.userAccepted,
+      includeFullFiles,
+      localRuntime: lastModelAssist.localRuntime,
+      modelAttempts: lastModelAssist.modelAttempts ?? [],
+      finalParserInserted: Boolean(lastModelAssist.finalParserInserted),
+      fallbackUsed: Boolean(lastModelAssist.fallbackUsed),
+    });
+    downloadParserTrainingExample(example);
+    return { ok: true, includeFullFiles, fileCount: example.activeBatchSummary.files.length };
+  }
+
+  async function copyModelDebug(kind) {
+    if (!modelDebug) return { ok: false, error: "No model debug information is available yet." };
+    const text = kind === "prompt"
+      ? JSON.stringify(modelDebug.promptSummary ?? {}, null, 2)
+      : String(modelDebug.lastRawResponse ?? "");
+    try {
+      await navigator.clipboard.writeText(text);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "The browser could not copy that debug text." };
+    }
+  }
+
+  function exportModelDebugExample() {
+    if (!modelDebug) return { ok: false, error: "No model debug information is available yet." };
+    const payload = {
+      version: 1,
+      setupVersion: "v6-premapping-repair",
+      exportedAt: new Date().toISOString(),
+      includesFullFiles: false,
+      modelSetup: { bundledModel: false, runtimeExternal: true },
+      localRuntime: {
+        provider: localModelConfig.provider,
+        baseUrlType: "local",
+        model: localModelConfig.model,
+      },
+      ...modelDebug,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `hypergraph-model-debug-${Date.now()}.json`;
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+    return { ok: true };
+  }
+
+  async function runCustom() {
+    const bindingCheck = validateParserBatchBinding(customCodeBinding, activeAgentBatch, agentFileBatches);
+    if (!bindingCheck.ok) return bindingCheck;
+    const activeIds = new Set(agentFiles.map(file => file.id));
+    const usesActiveBatch = customFiles.length > 0 && customFiles.every(file => activeIds.has(file.id));
+    if (usesActiveBatch && customFiles.length > 1 && activeAgentBatch?.parseMode === "unknown") {
+      return { ok: false, error: "Confirm whether the active files should be parsed together or separately before running Custom Parser." };
+    }
+    setCustomErr(""); setCustomResult(null); setCustomResultId(null); setCustomLogs([]); setCustomRunning(true);
+    try {
+      const raw = await runCustomParser(customCode, customFiles);
+      setCustomLogs(raw.logs ?? []);
+      const normalized = normalizeCustomParserOutput(raw.result);
+      setCustomResult(normalized);
+      const nextResultId = `result-${++customResultCounterRef.current}`;
+      setCustomResultId(nextResultId);
+      setCustomLogs(prev => [...prev, `✓ ${normalized.hyperedges.length} hyperedges parsed from ${normalized.source}.`]);
+      if (normalized.warnings?.length) setCustomLogs(prev => [...prev, ...normalized.warnings.map(w => "⚠ " + w)]);
+      if (normalized.hyperedges.length === 0) {
+        updateBatchParserStatus(customCodeBinding?.batchId, "failed");
+        return { ok: false, error: "Custom parser returned no hyperedges." };
+      }
+      const suspiciousWarnings = findSuspiciousOutputWarnings(normalized.hyperedges, usesActiveBatch ? activeAgentBatch : null);
+      if (suspiciousWarnings.length) {
+        setCustomLogs(prev => [...prev, ...suspiciousWarnings.map(warning => `⚠ ${warning}`)]);
+      }
+      const vertices = new Set(normalized.hyperedges.flatMap(hyperedge => hyperedge.vertices.map(String))).size;
+      const incidences = normalized.hyperedges.reduce((sum, hyperedge) => sum + hyperedge.vertices.length, 0);
+      let expectedOutputComparison = null;
+      const expectedMapping = activeAgentBatch?.mappingSpec?.files?.find(file => file.role === "validation_expected_output" && file.useAsInput === false);
+      const expectedFile = expectedMapping
+        ? activeAgentBatch.files.find(file => file.name === expectedMapping.fileName)
+        : null;
+      if (expectedFile) {
+        const expectedValue = parseExpectedOutputText(expectedFile.text, expectedFile.name);
+        expectedOutputComparison = compareWithExpectedOutput(normalized.hyperedges, expectedValue);
+        const comparisonLine = expectedOutputComparison.ok
+          ? `Expected-output comparison: ${expectedOutputComparison.vertexSetsMatched}/${expectedOutputComparison.vertexSetsTotal} hyperedge vertex sets matched.`
+          : `Expected-output comparison warning: ${expectedOutputComparison.warnings.join(" ")}`;
+        setCustomLogs(prev => [...prev, comparisonLine]);
+      }
+      if (["model", "deterministic", "mapping"].includes(customCodeSource)) {
+        setLastModelAssist(current => current ? {
+          ...current,
+          parserRunResult: {
+            passed: true,
+            stats: { vertices, hyperedges: normalized.hyperedges.length, incidences },
+            warnings: [...(normalized.warnings ?? []), ...suspiciousWarnings],
+          },
+        } : current);
+      }
+      updateBatchParserStatus(customCodeBinding?.batchId, "ran", {
+        vertices,
+        hyperedges: normalized.hyperedges.length,
+        incidences,
+      });
+      if (customCodeSource === "mapping" && customCodeBinding?.batchId) {
+        const batch = agentFileBatches.find(item => item.id === customCodeBinding.batchId);
+        updateBatchMapping(customCodeBinding.batchId, {
+          expectedOutputComparison,
+          mappingFeedback: { ...(batch?.mappingFeedback ?? {}), parserWorked: true },
+        });
+      }
+      return { ok: true, hyperedgeCount: normalized.hyperedges.length, resultId: nextResultId, suspiciousWarnings, expectedOutputComparison };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setCustomErr(message); setCustomResultId(null); setCustomLogs(e.logs ?? []);
+      if (["model", "deterministic", "mapping"].includes(customCodeSource)) {
+        setLastModelAssist(current => current ? {
+          ...current,
+          parserRunResult: { passed: false, stats: null, error: message },
+        } : current);
+      }
+      updateBatchParserStatus(customCodeBinding?.batchId, "failed");
+      if (customCodeSource === "mapping" && customCodeBinding?.batchId) {
+        const batch = agentFileBatches.find(item => item.id === customCodeBinding.batchId);
+        updateBatchMapping(customCodeBinding.batchId, {
+          mappingFeedback: { ...(batch?.mappingFeedback ?? {}), parserWorked: false },
+        });
+      }
+      return { ok: false, error: message };
+    }
     finally { setCustomRunning(false); }
   }
+
   function applyCustomResult() {
-    if (!customResult) return;
+    if (!customResult?.hyperedges?.length) return { ok: false, error: "Run the custom parser and validate a non-empty preview first." };
+    const bindingCheck = validateParserBatchBinding(customCodeBinding, activeAgentBatch, agentFileBatches);
+    if (!bindingCheck.ok) return bindingCheck;
     try {
-      const arr = Array.isArray(customResult) ? customResult : (customResult.canonicalHyperedges ?? customResult.hyperedges ?? []);
-      const { hyperedges: norm, warnings: w } = normalizeHyperedges(arr);
-      setHes(norm); setWarnings(w); setActiveSection("mappings");
-      showNotice("Custom parser applied — " + norm.length + " hyperedges.");
-    } catch (e) { setCustomErr(e.message); }
+      setHes(customResult.hyperedges);
+      setWarnings(customResult.warnings ?? []);
+      setActiveSection("mappings");
+      setGraphVersion(version => version + 1);
+      if (["model", "deterministic", "mapping"].includes(customCodeSource)) {
+        setLastModelAssist(current => current ? { ...current, userAccepted: true } : current);
+      }
+      updateBatchParserStatus(customCodeBinding?.batchId, "applied");
+      showNotice(`Custom parser applied — ${customResult.hyperedges.length} hyperedges loaded.`);
+      return { ok: true, hyperedgeCount: customResult.hyperedges.length };
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setCustomErr(message);
+      return { ok: false, error: message };
+    }
   }
 
-  // Freeform re-parse
-  function applyFreeform() {
-    if (!txt.trim()) { showNotice("Paste some text in the Freeform box first."); return; }
-    try {
-      const raw = parseFreeform(txt);
-      if (!raw.length) throw new Error("No hyperedges extracted.");
-      const { hyperedges: norm, warnings: w } = normalizeHyperedges(raw);
-      setHes(norm); setWarnings(w); setActiveSection("mappings");
-      showNotice("Freeform extraction applied — " + norm.length + " hyperedges.");
-    } catch (e) { showNotice("Error: " + e.message); }
+  function clearGraph() {
+    if (!hes?.length) return { ok: false, error: "No graph is currently loaded." };
+    setGraphVersion(version => version + 1);
+    setHes(null);
+    setWarnings([]);
+    setErr("");
+    setApplyBatch(false);
+    setActiveSection("mappings");
+    setVizLimit(50);
+    return { ok: true };
   }
 
-  // Batch updates applied on top of hes
-  const batchUpdates = useMemo(() => parseBatchUpdates(batchText), [batchText]);
-  const finalHes = useMemo(() => {
-    if (!hes) return null;
-    if (!applyBatch || batchUpdates.length === 0) return hes;
-    const result = applyBatchUpdates(hes, batchUpdates);
-    // Can't call setState inside useMemo — use ref to sync
-    return result.hyperedges;
-  }, [hes, applyBatch, batchUpdates]);
-  // Sync batch warnings separately
-  useEffect(() => {
-    if (!hes || !applyBatch || batchUpdates.length === 0) { setBatchWarnings([]); return; }
-    const result = applyBatchUpdates(hes, batchUpdates);
-    setBatchWarnings(result.warnings);
-  }, [hes, applyBatch, batchUpdates]);
+  function changeBatchApplication(nextValue) {
+    if (nextValue !== applyBatch && hes?.length) setGraphVersion(version => version + 1);
+    setApplyBatch(nextValue);
+  }
 
-  // Mappings
+  function scrollToVisualization() {
+    if (!vizRef.current) return false;
+    vizRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+    return true;
+  }
+
+  // Batch updates applied on top of existing hes
+  const batchUpdates = useMemo(() => {
+    const batchText = texts["batch"] ?? "";
+    if (!batchText.trim()) return [];
+    return parseBatchUpdates(batchText);
+  }, [texts]);
+
+  const batchApplication = useMemo(() => {
+    if (!hes || !applyBatch || batchUpdates.length === 0) return { hyperedges: hes, warnings: [] };
+    return applyBatchUpdates(hes, batchUpdates);
+  }, [hes, applyBatch, batchUpdates]);
+  const finalHes = batchApplication.hyperedges;
+  const batchWarnings = batchApplication.warnings;
+
+  const algo = useAlgorithms(finalHes);
+
   const h2v = useMemo(() => finalHes ? buildH2V(finalHes) : [], [finalHes]);
   const v2h = useMemo(() => finalHes ? buildV2H(finalHes) : [], [finalHes]);
   const h2h = useMemo(() => finalHes ? buildH2H(finalHes) : [], [finalHes]);
@@ -879,7 +1850,7 @@ function AppCore() {
   const vt = useMemo(() => expV2H(v2h), [v2h]);
   const ht2 = useMemo(() => expH2H(h2h), [h2h]);
 
-  const h2vRows = h2v.map(r => [r.hid, r.time != null ? String(r.time) : "—", r.vertices.join(", "), r.weight && r.weight !== 1 ? String(r.weight) : "1", String(r.vertices.length)]);
+  const h2vRows = h2v.map(r => [r.hid, r.time ?? "—", r.vertices.join(", "), r.weight && r.weight !== 1 ? r.weight : "1", String(r.vertices.length)]);
   const v2hRows = v2h.map(r => [String(r.vid), r.hyperedges.join(", "), String(r.hyperedges.length)]);
   const h2hRows = h2h.map(r => [r.hid, r.neighbors.length ? r.neighbors.map((n, i) => n + "[" + r.sharedVertices[i].join(",") + "]").join("  ") : "—", String(r.neighbors.length)]);
   const v2vRows = v2v.map(r => [String(r.src), String(r.dst), r.hyperedges.join(", "), String(r.weight)]);
@@ -890,11 +1861,13 @@ function AppCore() {
     { id: "h2v_txt", label: "h2v text", fn: "h2v.txt", text: () => ht },
     { id: "v2h_txt", label: "v2h text", fn: "v2h.txt", text: () => vt },
     { id: "h2h_txt", label: "h2h text", fn: "h2h.txt", text: () => ht2 },
+    { id: "canonical", label: "Canonical JSON", fn: "canonical.json", text: () => expCanonicalJSON(finalHes ?? [], { fmt }) },
     { id: "incidence", label: "Incidence CSV", fn: "incidence.csv", text: () => expIncidence(finalHes ?? []) },
     { id: "bipartite", label: "Bipartite CSV", fn: "bipartite.csv", text: () => expBipartite(finalHes ?? []) },
     { id: "clique", label: "Clique CSV", fn: "clique.csv", text: () => expClique(finalHes ?? []) },
     { id: "matrix", label: "Matrix CSV", fn: "incidence_matrix.csv", text: () => expMatrix(finalHes ?? []) },
     { id: "csr_json", label: "CSR JSON", fn: "csr.json", text: () => JSON.stringify(csr, null, 2) },
+    { id: "csr_csv", label: "CSR CSV", fn: "csr.csv", text: () => expCSRCsv(csr) },
     { id: "full_json", label: "Full JSON", fn: "hypergraph.json", text: () => JSON.stringify({ metadata: { E: st?.E, V: st?.V }, hyperedges: finalHes, h2v, v2h, h2h }, null, 2) },
     { id: "all_txt", label: "All mappings", fn: "all_mappings.txt", text: () => [ht, vt, ht2].join("\n\n---\n\n") },
   ];
@@ -908,15 +1881,168 @@ function AppCore() {
   ];
 
   const isCornell = fmt === "cornell";
+  const isCustom = fmt === "custom";
+  const isBatch = fmt === "batch";
   const isFreeform = fmt === "freeform";
+  const isAiPrompt = fmt === "ai_prompt";
+  const isNormalInput = !isCornell && !isCustom && !isBatch && !isFreeform && !isAiPrompt;
 
-  // Advanced tool definitions
-  const ADV_TOOLS = [
-    { id: "freeform", label: "Freeform / NLP", sub: "re-extract from natural language", color: T.purple },
-    { id: "ai_prompt", label: "AI Prompt", sub: "generate prompt for Claude / GPT", color: T.purple },
-    { id: "custom", label: "Custom Parser", sub: "run your own JS parser on files", color: T.teal },
-    { id: "batch", label: "Batch Updates", sub: "ADD_HYPEREDGE · REMOVE_VERTEX · …", color: T.amber },
-  ];
+  // Derived batch preview
+  const batchParsedCount = batchUpdates.length;
+  const batchUnknownCount = batchUpdates.filter(u => u.op === "UNKNOWN").length;
+
+  // Generated AI prompt preview (for copy-within-UI)
+  const aiPromptText = useMemo(() => buildAiPrompt(txt || "(paste your messy data above)"), [txt]);
+  const agentSummaryById = new Map((activeAgentBatch?.fileSummaries ?? []).map(summary => [summary.id, summary]));
+  const previousBatch = previousAgentBatch();
+
+  const agentState = {
+    fmt,
+    formatLabel: FMTS.find(f => f.id === fmt)?.label ?? fmt,
+    activeSection,
+    expId,
+    vizLimit,
+    stats: st,
+    hasGraph: Boolean(finalHes?.length),
+    hyperedgeCount: finalHes?.length ?? 0,
+    vertexCount: st?.V ?? 0,
+    incidenceCount: finalHes?.reduce((sum, hyperedge) => sum + hyperedge.vertices.length, 0) ?? 0,
+    graphVersion,
+    batchVersion,
+    customResultId,
+    agentFiles: agentFiles.map(({ id, name, size, type, extension }) => ({
+      id, name, size, type, extension, role: agentSummaryById.get(id)?.role ?? "unknown",
+    })),
+    agentFileCount: agentFiles.length,
+    agentDetection,
+    agentBatches: agentFileBatches.map(batch => ({
+      id: batch.id,
+      label: batch.label,
+      version: batch.version ?? 1,
+      fileCount: batch.files.length,
+      fileNames: batch.files.map(file => file.name),
+      parseMode: batch.parseMode,
+      detectedLabel: batch.detectedFormat?.label ?? "Unknown",
+      rolesSummary: (batch.fileSummaries ?? []).slice(0, 4).map(file => `${file.name}: ${file.role}`),
+      modelStatus: batch.modelStatus ?? "none",
+      parserStatus: batch.parserStatus ?? "none",
+      mappingSpecStatus: batch.mappingSpecStatus ?? "none",
+      mappingDatasetType: batch.mappingSpec?.datasetType ?? null,
+      mappingConfidence: batch.mappingSpec?.confidence ?? null,
+      mappingRevision: batch.mappingRevision ?? 0,
+      mappingRepairCount: batch.mappingRepairNotes?.length ?? 0,
+      mappingWarningCount: batch.mappingValidationWarnings?.length ?? 0,
+      statsSnapshot: batch.statsSnapshot ?? null,
+      modelRuns: (batch.modelRuns ?? []).slice(-4),
+      status: batch.status,
+      createdAt: batch.createdAt,
+    })),
+    activeBatchId,
+    lastTouchedBatchId,
+    previousBatchId: previousBatch?.id ?? null,
+    activeBatch: activeAgentBatch ? {
+      id: activeAgentBatch.id,
+      label: activeAgentBatch.label,
+      version: activeAgentBatch.version ?? 1,
+      fileNames: activeAgentBatch.files.map(file => file.name),
+      parseMode: activeAgentBatch.parseMode,
+      detectedFormat: activeAgentBatch.detectedFormat,
+      fileSummaries: activeAgentBatch.fileSummaries,
+      metadataOnly: activeAgentBatch.metadataOnly,
+      batchUpdate: activeAgentBatch.batchUpdate,
+      separateGraphFiles: activeAgentBatch.separateGraphFiles,
+      mixedFormats: activeAgentBatch.mixedFormats,
+      mappingSpec: activeAgentBatch.mappingSpec,
+      mappingSource: activeAgentBatch.mappingSource ?? "none",
+      mappingRevision: activeAgentBatch.mappingRevision ?? 0,
+      mappingSpecStatus: activeAgentBatch.mappingSpecStatus ?? "none",
+      mappingSpecValidationErrors: activeAgentBatch.mappingSpecValidationErrors ?? [],
+      mappingValidationWarnings: activeAgentBatch.mappingValidationWarnings ?? [],
+      mappingRepairNotes: activeAgentBatch.mappingRepairNotes ?? [],
+      mappingInformationalNotes: activeAgentBatch.mappingInformationalNotes ?? [],
+      deterministicDraftMapping: activeAgentBatch.deterministicDraftMapping,
+      modelRefinedMapping: activeAgentBatch.modelRefinedMapping,
+      repairedMapping: activeAgentBatch.repairedMapping,
+      mappingValidation: activeAgentBatch.mappingValidation,
+      selectedMappingForParser: activeAgentBatch.selectedMappingForParser,
+      preMappingDiagnostics: activeAgentBatch.preMappingDiagnostics,
+      mappingSpecAccepted: Boolean(activeAgentBatch.mappingSpecAccepted),
+      mappingFeedback: activeAgentBatch.mappingFeedback,
+      generatedParserFromMapping: activeAgentBatch.generatedParserFromMapping,
+      expectedOutputComparison: activeAgentBatch.expectedOutputComparison,
+      fineTuneExampleCount: activeAgentBatch.fineTuneExamples?.length ?? 0,
+    } : null,
+    customFileCount: customFiles.length,
+    customCodeVersion,
+    customCodeExists: Boolean(customCode.trim()),
+    customCodeSource,
+    customCodeBinding,
+    customResultCount: customResult?.hyperedges?.length ?? 0,
+    customErr,
+    customRunning,
+    loading,
+    warningCount: warnings.length + batchWarnings.length,
+    err,
+    localModel: {
+      config: localModelConfig,
+      status: localModelStatus,
+      message: localModelMessage,
+      models: localModelModels,
+      busy: localModelBusy,
+      lastTask: lastModelAssist?.task ?? null,
+      hasTrainingExample: Boolean(lastModelAssist),
+      debug: modelDebug,
+    },
+  };
+
+  const agentActions = {
+    uploadAgentFiles,
+    clearAgentFiles,
+    clearAllAgentBatches,
+    clearPreviousAgentBatch,
+    viewPreviousAgentBatch,
+    addActiveFilesToPreviousBatch,
+    setActiveAgentBatch,
+    renameAgentBatch,
+    duplicateAgentBatch,
+    deleteAgentBatch,
+    setAgentBatchParseMode,
+    removeAgentFile,
+    autoDetectUploadedFiles: autoDetectAgentFiles,
+    parseUploadedFiles: parseAgentFiles,
+    routeUploadedFiles: routeAgentFiles,
+    useUploadedFilesWithCustomParser: useAgentFilesWithCustomParser,
+    prepareCustomParserForActiveBatch,
+    generateDeterministicStarterParser: prepareCustomParserForActiveBatch,
+    generateDeterministicMapping,
+    validateActiveMappingSpec,
+    applyEditedMappingSpec,
+    autoRepairActiveMapping,
+    useDeterministicDraftMapping,
+    useRepairedMapping,
+    generateParserFromActiveMapping,
+    setActiveMappingFeedback,
+    exportActiveMappingSpec,
+    exportMappingFineTuneExample,
+    exportMappingFineTuneJsonl,
+    compareActiveExpectedOutput,
+    updateLocalModelSettings,
+    testConfiguredLocalModel,
+    listConfiguredLocalModels,
+    runLocalModelAssist,
+    exportParserTrainingExample,
+    copyModelDebug,
+    exportModelDebugExample,
+    switchInputFormat: sw,
+    parseCurrentInput: parse,
+    runCustomParser: runCustom,
+    applyCustomParserResult: applyCustomResult,
+    setVisualLimit: setVizLimit,
+    setActiveSection,
+    selectExportPreview: setExpId,
+    clearGraph,
+    scrollToVisualization,
+  };
 
   return (
     <div style={{ background: T.bg, minHeight: "100vh", width: "100%", color: T.text, fontFamily: "-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif" }}>
@@ -925,29 +2051,36 @@ function AppCore() {
       {/* Nav */}
       <div style={{ background: T.surface, borderBottom: "1px solid " + T.border, display: "flex", alignItems: "center", gap: 16, height: 62, padding: "0 40px", boxSizing: "border-box", boxShadow: "0 1px 4px rgba(0,0,0,0.06)" }}>
         <div style={{ width: 34, height: 34, background: T.accent, borderRadius: 9, display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 18, flexShrink: 0 }}>⬡</div>
-        <span style={{ fontWeight: 800, fontSize: 20, letterSpacing: -.5, color: T.text }}>Hypergraph Converter</span>
+        <span style={{ fontWeight: 800, fontSize: 20, letterSpacing: -.5, color: T.text }}>Hypergraph Converter Studio</span>
         <div style={{ flex: 1 }} />
         {notice && <span style={{ fontSize: 13, color: T.green, fontWeight: 500, padding: "4px 12px", background: T.greenLt, borderRadius: 6, border: "1px solid " + T.green + "44" }}>{notice}</span>}
-        <span style={{ fontSize: 13, color: T.textFaint, fontFamily: "monospace" }}>h2v · v2h · h2h · v2v</span>
+        <span style={{ fontSize: 13, color: T.textFaint, fontFamily: "monospace" }}>h2v · v2h · h2h</span>
       </div>
 
       <div style={{ padding: "32px 40px 100px", width: "100%", boxSizing: "border-box" }}>
 
-        {/* ── Input format pills ─────────────────────────────────────────────── */}
+        {/* Format pills — grouped */}
         <div style={{ marginBottom: 24 }}>
-          <div style={{ fontSize: 12, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1.2, marginBottom: 12, fontWeight: 700 }}>Input Format</div>
+          <div style={{ fontSize: 12, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1.2, marginBottom: 8, fontWeight: 700 }}>Input Format</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+            {FMTS.filter(f => f.group === "core").map(f => <Pill key={f.id} label={f.label} sub={f.sub} active={fmt === f.id} onClick={() => sw(f.id)} />)}
+          </div>
+          <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1, marginBottom: 8, fontWeight: 600 }}>Advanced</div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            {FMTS.map(f => <Pill key={f.id} label={f.label} sub={f.sub} active={fmt === f.id} onClick={() => sw(f.id)} />)}
+            {FMTS.filter(f => f.group === "advanced").map(f => {
+              const colorMap = { freeform: T.purple, ai_prompt: T.purple, custom: T.teal, batch: T.amber };
+              return <Pill key={f.id} label={f.label} sub={f.sub} active={fmt === f.id} onClick={() => sw(f.id)} color={colorMap[f.id]} />;
+            })}
           </div>
         </div>
 
-        {/* ── Input card ────────────────────────────────────────────────────── */}
+        {/* Input card */}
         <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 14, padding: 28, marginBottom: 20, boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18, flexWrap: "wrap", gap: 8 }}>
-            <span style={{ fontSize: 16, fontWeight: 700, color: T.text }}>{FMTS.find(f => f.id === fmt)?.label} Input</span>
+            <span style={{ fontSize: 16, fontWeight: 700, color: T.text }}>{FMTS.find(f => f.id === fmt)?.label}</span>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button onClick={loadEx} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.border, background: T.card, color: T.textDim, fontSize: 13, cursor: "pointer" }}>Load Example</button>
-              {!isCornell && <button onClick={autoDetectFmt} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.teal, background: T.tealLt, color: T.teal, fontSize: 13, cursor: "pointer", fontWeight: 600 }}>Auto-detect</button>}
+              {!isCustom && !isBatch && !isAiPrompt && <button onClick={loadEx} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.border, background: T.card, color: T.textDim, fontSize: 13, cursor: "pointer", fontWeight: 500 }}>Load Example</button>}
+              {!isCustom && !isBatch && !isCornell && !isAiPrompt && <button onClick={autoDetectFmt} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.teal, background: T.tealLt, color: T.teal, fontSize: 13, cursor: "pointer", fontWeight: 600 }}>Auto-detect</button>}
             </div>
           </div>
 
@@ -956,40 +2089,158 @@ function AppCore() {
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
               {[{ label: "nverts.txt", val: nv, set: setNv, ph: "3\n2\n4", go: nvGo }, { label: "simplices.txt", val: sv, set: setSv, ph: "1\n2\n3\n2\n4", go: svGo }, { label: "times.txt (opt)", val: tv, set: setTv, ph: "10\n15\n21", go: tvGo }].map(({ label, val, set, ph, go }) => (
                 <div key={label}>
-                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 7 }}><span style={{ fontSize: 13, color: T.textDim, fontFamily: "monospace", fontWeight: 600 }}>{label}</span><button onClick={go} style={{ fontSize: 13, color: T.accent, background: "none", border: "none", cursor: "pointer", fontWeight: 600 }}>↑ upload</button></div>
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 7 }}><span style={{ fontSize: 13, color: T.textDim, fontFamily: "monospace", fontWeight: 600 }}>{label}</span><button onClick={go} style={{ fontSize: 13, color: T.accent, background: "none", border: "none", cursor: "pointer", padding: 0, fontWeight: 600 }}>↑ upload</button></div>
                   <textarea rows={8} placeholder={ph} value={val} onChange={e => set(e.target.value)} style={inputSt} />
                 </div>
               ))}
             </div>
           )}
 
-          {/* Freeform info box */}
+          {/* AI Prompt panel */}
+          {isAiPrompt && (
+            <div>
+              <div style={{ fontSize: 13, color: T.purple, marginBottom: 12, padding: "10px 14px", background: T.purpleLt, borderRadius: 8, border: "1px solid " + T.purple + "33", lineHeight: 1.7 }}>
+                <strong>How it works:</strong> Paste any messy or natural-language graph data below. Click <strong>Copy AI Prompt</strong> and paste it into Claude, ChatGPT, or Gemini. The LLM will return canonical JSON — paste that into the <strong>JSON</strong> tab and click Convert.
+              </div>
+              <textarea
+                rows={9}
+                value={txt}
+                onChange={e => setTxt(e.target.value)}
+                placeholder={EX.ai_prompt}
+                style={inputSt}
+              />
+              <div style={{ display: "flex", gap: 10, marginTop: 14, alignItems: "center", flexWrap: "wrap" }}>
+                <button
+                  onClick={copyAiPrompt}
+                  style={{ padding: "10px 24px", borderRadius: 9, background: T.purple, border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer", boxShadow: "0 3px 10px rgba(109,40,217,0.3)" }}
+                >
+                  ⬡ Copy AI Prompt
+                </button>
+                <span style={{ fontSize: 13, color: T.textDim }}>→ paste result into the <strong>JSON</strong> tab</span>
+              </div>
+              {txt.trim() && (
+                <div style={{ marginTop: 16 }}>
+                  <div style={{ fontSize: 12, color: T.textFaint, textTransform: "uppercase", letterSpacing: .7, fontWeight: 600, marginBottom: 8 }}>Generated prompt preview</div>
+                  <div style={{ background: "#1E1E2E", borderRadius: 10, padding: 14, maxHeight: 200, overflowY: "auto", border: "1px solid " + T.border }}>
+                    <pre style={{ margin: 0, fontSize: 11, fontFamily: "monospace", color: "#A0C0FF", whiteSpace: "pre-wrap", lineHeight: 1.7 }}>{aiPromptText}</pre>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Custom Parser panel */}
+          {isCustom && (
+            <div>
+              <div style={{ fontSize: 13, color: T.textDim, marginBottom: 10, padding: "8px 12px", background: T.card, borderRadius: 8, border: "1px solid " + T.border, lineHeight: 1.7 }}>
+                Define <code>async function parseHypergraph(files, helpers)</code>. Return an array, <code>{"{ canonicalHyperedges }"}</code>, <code>{"{ h2v }"}</code>, or <code>{"{ incidences }"}</code>.
+                <br />Helpers available: <code>splitLines</code> · <code>parseCSV</code> · <code>unique</code> · <code>groupBy</code> · <code>toCanonical</code> · <code>buildFromIncidence</code>
+              </div>
+              <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
+                <button onClick={cfGo} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.accent, background: T.accentLt, color: T.accent, fontSize: 13, cursor: "pointer", fontWeight: 600 }}>↑ Upload files</button>
+                {customFiles.length > 0 && <span style={{ fontSize: 13, color: T.textDim }}>{customFiles.length} file(s): {customFiles.map(f => f.name).join(", ")}</span>}
+                {customFiles.length > 0 && <button onClick={() => { setCustomFiles([]); setCustomResult(null); setCustomResultId(null); }} style={{ fontSize: 12, color: T.textDim, background: "none", border: "none", cursor: "pointer" }}>clear</button>}
+              </div>
+              <textarea rows={14} value={customCode} onChange={e => updateCustomCode(e.target.value, "user")} style={{ ...inputSt, fontFamily: "monospace", fontSize: 12 }} />
+              <div style={{ display: "flex", gap: 10, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
+                <button onClick={runCustom} disabled={customRunning} style={{ padding: "9px 24px", borderRadius: 8, background: customRunning ? T.textFaint : T.teal, border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: customRunning ? "not-allowed" : "pointer" }}>
+                  {customRunning ? "Running…" : "▶ Run Parser"}
+                </button>
+                {customResult && (
+                  <button onClick={applyCustomResult} style={{ padding: "9px 20px", borderRadius: 8, background: T.green, border: "none", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>
+                    Apply to graph →
+                  </button>
+                )}
+                {customErr && <span style={{ fontSize: 13, color: T.rose }}>⚠ {customErr}</span>}
+              </div>
+              {customLogs.length > 0 && (
+                <div style={{ marginTop: 12, background: "#1E1E2E", borderRadius: 8, padding: 12, maxHeight: 140, overflowY: "auto" }}>
+                  <div style={{ fontSize: 10, color: "#888", textTransform: "uppercase", letterSpacing: .6, marginBottom: 6 }}>Console output</div>
+                  {customLogs.map((l, i) => <div key={i} style={{ fontSize: 12, fontFamily: "monospace", color: l.startsWith("⚠") ? "#FFB347" : l.startsWith("✓") ? "#7CFC00" : "#A0C0FF", lineHeight: 1.6 }}>{l}</div>)}
+                </div>
+              )}
+              {customResult && (
+                <div style={{ marginTop: 12, background: T.greenLt, border: "1px solid " + T.green + "44", borderRadius: 8, padding: 12 }}>
+                  <div style={{ fontSize: 12, color: T.green, fontWeight: 600, marginBottom: 4 }}>
+                    Preview — {customResult.hyperedges.length} hyperedges · source: {customResult.source}
+                  </div>
+                  <pre style={{ fontSize: 11, fontFamily: "monospace", color: T.text, margin: 0, whiteSpace: "pre-wrap", maxHeight: 120, overflowY: "auto" }}>
+                    {JSON.stringify(customResult.hyperedges.slice(0, 3), null, 2)}
+                    {customResult.hyperedges.length > 3 ? "\n…" : ""}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Batch Updates panel */}
+          {isBatch && (
+            <div>
+              <div style={{ fontSize: 13, color: T.textDim, marginBottom: 10, padding: "10px 14px", background: T.card, borderRadius: 8, border: "1px solid " + T.border, lineHeight: 1.8 }}>
+                <strong>Supported commands</strong><br />
+                <code>ADD_HYPEREDGE h5: A, B, C</code> · <code>REMOVE_HYPEREDGE h2</code><br />
+                <code>ADD_VERTEX h1: D</code> · <code>REMOVE_VERTEX h3: A</code><br />
+                <code>UPDATE_WEIGHT h4: 2.5</code> · <code>UPDATE_TIME h4: 2027</code> · <code>SET_ATTR h1: priority=high</code><br />
+                <span style={{ color: T.amber }}>Convert a base dataset first, then enable Apply below.</span>
+              </div>
+              <textarea rows={9} value={txt} onChange={e => setTxt(e.target.value)} placeholder={EX.batch} style={inputSt} />
+              <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, color: T.textDim, cursor: "pointer" }}>
+                  <input type="checkbox" checked={applyBatch} onChange={e => changeBatchApplication(e.target.checked)} style={{ width: 16, height: 16, accentColor: T.accent }} />
+                  Apply batch commands to current hypergraph
+                </label>
+                {batchParsedCount > 0 && (
+                  <span style={{ fontSize: 13, color: T.textDim }}>
+                    {batchParsedCount} command{batchParsedCount !== 1 ? "s" : ""} parsed
+                    {batchUnknownCount > 0 ? <span style={{ color: T.amber }}> · {batchUnknownCount} unknown</span> : ""}
+                  </span>
+                )}
+              </div>
+              {batchWarnings.length > 0 && applyBatch && (
+                <div style={{ marginTop: 12, padding: "10px 14px", background: T.amberLt, border: "1px solid " + T.amber + "55", borderRadius: 8 }}>
+                  <div style={{ fontSize: 12, color: T.amber, fontWeight: 600, marginBottom: 6 }}>Batch warnings</div>
+                  {batchWarnings.map((w, i) => <div key={i} style={{ fontSize: 12, color: T.amber, lineHeight: 1.6 }}>⚠ {w}</div>)}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Freeform panel */}
           {isFreeform && (
-            <div style={{ fontSize: 13, color: T.purple, marginBottom: 10, padding: "10px 14px", background: T.purpleLt, borderRadius: 8, border: "1px solid " + T.purple + "33", lineHeight: 1.7 }}>
-              <strong>How it works:</strong> Extracts capitalized proper nouns from each sentence as vertices; each sentence becomes a hyperedge.
-              For better accuracy, use the <strong>AI Prompt</strong> tool (available below after convert).
+            <div>
+              <div style={{ fontSize: 13, color: T.purple, marginBottom: 10, padding: "10px 14px", background: T.purpleLt, borderRadius: 8, border: "1px solid " + T.purple + "33", lineHeight: 1.7 }}>
+                <strong>How it works:</strong> Paste natural language text. Each sentence becomes a hyperedge; capitalized proper nouns become vertices.
+                <br />For better accuracy, use the <strong>AI Prompt</strong> tab instead — it sends your text to an external LLM and returns clean canonical JSON.
+              </div>
+              <textarea rows={9} value={txt} onChange={e => setTxt(e.target.value)} placeholder={EX.freeform} style={inputSt} />
             </div>
           )}
 
           {/* Normal single textarea */}
-          {!isCornell && (
+          {isNormalInput && (
             <div>
-              {!isFreeform && <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}><button onClick={fGo} style={{ fontSize: 13, color: T.accent, background: "none", border: "none", cursor: "pointer", fontWeight: 600 }}>↑ upload file</button></div>}
+              <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+                <button onClick={fGo} style={{ fontSize: 13, color: T.accent, background: "none", border: "none", cursor: "pointer", padding: 0, fontWeight: 600 }}>↑ upload file</button>
+              </div>
               <textarea rows={fmt === "json" || fmt === "csr_json" ? 12 : 9} value={txt} onChange={e => setTxt(e.target.value)} placeholder={typeof EX[fmt] === "string" ? EX[fmt] : ""} style={inputSt} />
             </div>
           )}
 
-          {/* Convert button */}
-          <div style={{ marginTop: 20, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-            <button onClick={parse} disabled={loading} style={{ padding: "12px 36px", borderRadius: 10, background: loading ? T.textFaint : T.accent, border: "none", color: "#fff", fontWeight: 700, fontSize: 16, cursor: loading ? "not-allowed" : "pointer", boxShadow: loading ? "none" : "0 3px 12px rgba(79,62,232,0.4)", transition: "all .2s" }}>
-              {loading ? "Converting…" : "Convert →"}
-            </button>
-            {err && <span style={{ fontSize: 14, color: T.rose, fontWeight: 500 }}>⚠ {err}</span>}
-            {warnings.length > 0 && <span style={{ fontSize: 13, color: T.amber }}>⚠ {warnings.length} warning{warnings.length !== 1 ? "s" : ""}: {warnings[0]}{warnings.length > 1 ? " …" : ""}</span>}
-          </div>
+          {/* Convert button — not shown for custom/ai_prompt */}
+          {!isCustom && !isAiPrompt && (
+            <div style={{ marginTop: 20, display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+              {!isBatch && (
+                <button onClick={parse} disabled={loading} style={{ padding: "12px 36px", borderRadius: 10, background: loading ? T.textFaint : T.accent, border: "none", color: "#fff", fontWeight: 700, fontSize: 16, cursor: loading ? "not-allowed" : "pointer", boxShadow: loading ? "none" : "0 3px 12px rgba(79,62,232,0.4)", transition: "all .2s" }}>
+                  {loading ? "Converting…" : "Convert →"}
+                </button>
+              )}
+              {err && <span style={{ fontSize: 14, color: T.rose, fontWeight: 500 }}>⚠ {err}</span>}
+              {warnings.length > 0 && <span style={{ fontSize: 13, color: T.amber }}>⚠ {warnings.length} warning{warnings.length !== 1 ? "s" : ""}: {warnings[0]}{warnings.length > 1 ? " …" : ""}</span>}
+            </div>
+          )}
         </div>
 
-        {/* ── Stats bar ─────────────────────────────────────────────────────── */}
+        {/* Stats bar */}
         {st && (
           <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 10, marginBottom: 24 }}>
             <StatCard label="Hyperedges" value={st.E} color={T.accent} />
@@ -1002,7 +2253,7 @@ function AppCore() {
           </div>
         )}
 
-        {/* ── Mappings / Stats / Export tabs ────────────────────────────────── */}
+        {/* Section tabs */}
         {finalHes && (
           <>
             <div style={{ display: "flex", gap: 4, marginBottom: 20, borderBottom: "1px solid " + T.border }}>
@@ -1013,34 +2264,23 @@ function AppCore() {
               ))}
             </div>
 
-            {/* Mappings: 2×2 grid — h2v & v2h top, h2h & v2v bottom */}
+            {/* Mappings tab */}
             {activeSection === "mappings" && (
-              <div>
-                {/* Top row: h2v + v2h */}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginBottom: 16 }}>
-                  <MappingBox title="h2v" color={T.accent} text={ht} rows={h2vRows} cols={["ID", "Time", "Vertices", "Weight", "Card."]} />
-                  <MappingBox title="v2h" color={T.teal} text={vt} rows={v2hRows} cols={["Vertex", "Hyperedges", "Degree"]} />
-                </div>
-                {/* Bottom row: h2h + v2v */}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-                  <MappingBox title="h2h" color={T.amber} text={ht2} rows={h2hRows} cols={["Hyperedge", "Neighbors [shared]", "Degree"]} />
-                  <div style={{ display: "flex", flexDirection: "column" }}>
-                    <div style={{ fontSize: 15, fontWeight: 700, color: T.purple, marginBottom: 8, fontFamily: "monospace" }}>v2v</div>
-                    <div style={{ border: "1px solid " + T.border, borderRadius: 10, overflow: "hidden", flex: 1 }}>
-                      {v2v.length > 0 ? (
-                        <>
-                          <div style={{ overflowX: "auto", overflowY: "auto", maxHeight: 220 }}>
-                            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, fontFamily: "monospace" }}>
-                              <thead><tr>{["Vertex A", "Vertex B", "Shared Edges", "Co-weight"].map(c => (<th key={c} style={{ textAlign: "left", padding: "8px 12px", background: T.card, color: T.textDim, fontWeight: 600, fontSize: 11, textTransform: "uppercase", borderBottom: "1px solid " + T.border, whiteSpace: "nowrap" }}>{c}</th>))}</tr></thead>
-                              <tbody>{v2vRows.slice(0, 80).map((row, i) => (<tr key={i} style={{ background: i % 2 ? T.card : T.surface }}>{row.map((cell, j) => (<td key={j} style={{ padding: "6px 12px", color: j < 2 ? T.purple : T.text, fontWeight: j < 2 ? 700 : 400, borderBottom: "1px solid " + T.border + "44" }}>{cell}</td>))}</tr>))}</tbody>
-                            </table>
-                          </div>
-                          <div style={{ borderTop: "1px solid " + T.border, padding: "10px 12px", background: T.card }}>
-                            <pre style={{ margin: 0, fontSize: 12, fontFamily: "monospace", color: T.purple, whiteSpace: "pre-wrap", maxHeight: 60, overflowY: "auto", lineHeight: 1.6 }}>{v2vRows.slice(0, 5).map(r => r[0] + " — " + r[1] + " [w=" + r[3] + "]").join("\n")}</pre>
-                          </div>
-                        </>
-                      ) : <div style={{ padding: 24, color: T.textFaint, fontSize: 13, textAlign: "center" }}>No co-membership edges<br />(need hyperedges with 2+ vertices)</div>}
-                    </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16, marginBottom: 16 }}>
+                <MappingBox title="h2v" color={T.accent} text={ht} rows={h2vRows} cols={["ID", "Time", "Vertices", "Weight", "Card."]} />
+                <MappingBox title="v2h" color={T.teal} text={vt} rows={v2hRows} cols={["Vertex", "Hyperedges", "Degree"]} />
+                <MappingBox title="h2h" color={T.amber} text={ht2} rows={h2hRows} cols={["Hyperedge", "Neighbors [shared]", "Degree"]} />
+              </div>
+            )}
+            {activeSection === "mappings" && v2v.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: T.purple, marginBottom: 8, fontFamily: "monospace" }}>v2v (co-membership projection)</div>
+                <div style={{ border: "1px solid " + T.border, borderRadius: 10, overflow: "hidden" }}>
+                  <div style={{ overflowX: "auto", maxHeight: 200 }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, fontFamily: "monospace" }}>
+                      <thead><tr>{["Vertex A", "Vertex B", "Shared Hyperedges", "Co-weight"].map(c => (<th key={c} style={{ textAlign: "left", padding: "8px 12px", background: T.card, color: T.textDim, fontWeight: 600, fontSize: 11, textTransform: "uppercase", borderBottom: "1px solid " + T.border }}>{c}</th>))}</tr></thead>
+                      <tbody>{v2vRows.slice(0, 50).map((row, i) => (<tr key={i} style={{ background: i % 2 ? T.card : T.surface }}>{row.map((cell, j) => (<td key={j} style={{ padding: "6px 12px", color: j < 2 ? T.purple : T.text, fontWeight: j < 2 ? 700 : 400, borderBottom: "1px solid " + T.border + "44" }}>{cell}</td>))}</tr>))}</tbody>
+                    </table>
                   </div>
                 </div>
               </div>
@@ -1063,9 +2303,11 @@ function AppCore() {
                     </div>
                     <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 12, padding: 18, boxShadow: "0 2px 6px rgba(0,0,0,0.05)" }}>
                       <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: .6, fontWeight: 600, marginBottom: 8 }}>Hyperedge Triads</div>
-                      {triads != null ? <div style={{ fontSize: 32, fontWeight: 800, color: T.amber, fontFamily: "monospace", marginBottom: 4 }}>{triads.toLocaleString()}</div> : <div style={{ fontSize: 13, color: T.textDim, marginBottom: 4 }}>Too large to count</div>}
+                      {triads != null ? <div style={{ fontSize: 32, fontWeight: 800, color: T.amber, fontFamily: "monospace", marginBottom: 4 }}>{triads.toLocaleString()}</div> : <div style={{ fontSize: 13, color: T.textDim, marginBottom: 4 }}>Too large to count in browser</div>}
                       <div style={{ fontSize: 12, color: T.textDim, marginBottom: 14 }}>Triangles in the line graph</div>
-                      <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: .6, fontWeight: 600, marginBottom: 8 }}>Validation {issues.length === 0 ? <span style={{ color: T.green }}>✓ Clean</span> : <span style={{ color: T.rose }}>{issues.length} issue{issues.length !== 1 ? "s" : ""}</span>}</div>
+                      <div style={{ fontSize: 11, color: T.textFaint, textTransform: "uppercase", letterSpacing: .6, fontWeight: 600, marginBottom: 8 }}>
+                        Validation {issues.length === 0 ? <span style={{ color: T.green }}>✓ Clean</span> : <span style={{ color: T.rose }}>{issues.length} issue{issues.length !== 1 ? "s" : ""}</span>}
+                      </div>
                       {issues.map((iss, i) => (<div key={i} style={{ fontSize: 12, color: T.rose, marginBottom: 4, lineHeight: 1.5 }}>⚠ {iss.msg}</div>))}
                       {issues.length === 0 && <div style={{ fontSize: 12, color: T.green }}>No duplicates or self-loops found.</div>}
                     </div>
@@ -1109,146 +2351,32 @@ function AppCore() {
           </>
         )}
 
-        {/* ── Visualization ─────────────────────────────────────────────────── */}
+        {/* Visualization */}
+        {finalHes && finalHes.length > 0 && (
+          <div ref={vizRef} style={{ marginTop: 40, scrollMarginTop: 20 }}>
+            <Viz hyperedges={finalHes} vizLimit={vizLimit} setVizLimit={setVizLimit} algoHighlight={algo.highlight} componentColors={algo.componentColors} />
+          </div>
+        )}
+
+        {/* Algorithms */}
         {finalHes && finalHes.length > 0 && (
           <div style={{ marginTop: 40 }}>
-            <Viz hyperedges={finalHes} vizLimit={vizLimit} setVizLimit={setVizLimit} />
+            <AlgorithmsPanel algo={algo} />
           </div>
         )}
 
-        {/* ── Advanced Tools (shown AFTER convert, data is preserved) ────────── */}
-        {finalHes && (
-          <div style={{ marginTop: 48 }}>
-            <div style={{ fontSize: 13, color: T.textFaint, textTransform: "uppercase", letterSpacing: 1.2, marginBottom: 14, fontWeight: 700 }}>
-              Advanced Tools
-            </div>
-            {/* Tool selector pills */}
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 20 }}>
-              {ADV_TOOLS.map(t => (
-                <Pill key={t.id} label={t.label} sub={t.sub} active={advTool === t.id} color={t.color}
-                  onClick={() => setAdvTool(prev => prev === t.id ? null : t.id)} />
-              ))}
-            </div>
+        {/* Dashboard Route Agent */}
+        <div style={{ marginTop: 40 }}>
+          <AgentChatPanel agentState={agentState} agentActions={agentActions} />
+        </div>
 
-            {/* Freeform tool */}
-            {advTool === "freeform" && (
-              <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 14, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
-                <div style={{ fontSize: 15, fontWeight: 700, color: T.purple, marginBottom: 12 }}>Freeform / NLP Extraction</div>
-                <div style={{ fontSize: 13, color: T.purple, marginBottom: 12, padding: "10px 14px", background: T.purpleLt, borderRadius: 8, border: "1px solid " + T.purple + "33", lineHeight: 1.7 }}>
-                  Paste natural language text. Each sentence → one hyperedge. Capitalized proper nouns → vertices.<br />
-                  This <strong>replaces</strong> the current graph. For better results use the AI Prompt tool.
-                </div>
-                <textarea rows={6} value={txt} onChange={e => setTxt(e.target.value)} placeholder={EX.freeform} style={inputSt} />
-                <div style={{ marginTop: 12, display: "flex", gap: 10 }}>
-                  <button onClick={applyFreeform} style={{ padding: "9px 24px", borderRadius: 8, background: T.purple, border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>Extract & Apply</button>
-                </div>
-              </div>
-            )}
-
-            {/* AI Prompt tool */}
-            {advTool === "ai_prompt" && (
-              <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 14, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
-                <div style={{ fontSize: 15, fontWeight: 700, color: T.purple, marginBottom: 12 }}>AI Prompt Generator</div>
-                <div style={{ fontSize: 13, color: T.purple, marginBottom: 12, padding: "10px 14px", background: T.purpleLt, borderRadius: 8, border: "1px solid " + T.purple + "33", lineHeight: 1.7 }}>
-                  Paste your messy data below → copy the generated prompt → run it in Claude / ChatGPT / Gemini → paste the returned JSON into the <strong>JSON</strong> tab above → click Convert.
-                </div>
-                <textarea rows={7} value={aiText} onChange={e => setAiText(e.target.value)} placeholder={"Paper 1 has Alice, Bob, and Charlie.\nTransaction T10 includes Milk, Bread, Eggs.\nEvent EV1 includes P01, P02, P03."} style={inputSt} />
-                <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                  <button onClick={copyAiPrompt} style={{ padding: "9px 24px", borderRadius: 8, background: T.purple, border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer" }}>⬡ Copy AI Prompt</button>
-                  <span style={{ fontSize: 13, color: T.textDim }}>→ paste result into the JSON tab, then Convert</span>
-                </div>
-                {aiText.trim() && (
-                  <div style={{ marginTop: 16, background: "#1E1E2E", borderRadius: 10, padding: 14, maxHeight: 200, overflowY: "auto", border: "1px solid " + T.border }}>
-                    <div style={{ fontSize: 10, color: "#888", textTransform: "uppercase", letterSpacing: .6, marginBottom: 6 }}>Generated prompt preview</div>
-                    <pre style={{ margin: 0, fontSize: 11, fontFamily: "monospace", color: "#A0C0FF", whiteSpace: "pre-wrap", lineHeight: 1.7 }}>{buildAiPrompt(aiText)}</pre>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Custom Parser tool */}
-            {advTool === "custom" && (
-              <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 14, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
-                <div style={{ fontSize: 15, fontWeight: 700, color: T.teal, marginBottom: 12 }}>Custom Parser Studio</div>
-                <div style={{ fontSize: 13, color: T.textDim, marginBottom: 12, padding: "8px 12px", background: T.card, borderRadius: 8, border: "1px solid " + T.border, lineHeight: 1.7 }}>
-                  Define <code>async function parseHypergraph(files, helpers)</code>. Return an array or object with <code>hyperedges</code> / <code>canonicalHyperedges</code>.<br />
-                  Applying the result <strong>replaces</strong> the current graph. Helpers: <code>splitLines</code> · <code>unique</code> · <code>parseCSV</code>
-                </div>
-                <div style={{ display: "flex", gap: 8, marginBottom: 12, alignItems: "center", flexWrap: "wrap" }}>
-                  <button onClick={cfGo} style={{ padding: "6px 14px", borderRadius: 8, border: "1px solid " + T.teal, background: T.tealLt, color: T.teal, fontSize: 13, cursor: "pointer", fontWeight: 600 }}>↑ Upload files</button>
-                  {customFiles.length > 0 && <span style={{ fontSize: 13, color: T.textDim }}>{customFiles.length} file(s): {customFiles.map(f => f.name).join(", ")}</span>}
-                  {customFiles.length > 0 && <button onClick={() => { setCustomFiles([]); setCustomResult(null); }} style={{ fontSize: 12, color: T.textDim, background: "none", border: "none", cursor: "pointer" }}>clear</button>}
-                </div>
-                <textarea rows={13} value={customCode} onChange={e => setCustomCode(e.target.value)} style={{ ...inputSt, fontFamily: "monospace", fontSize: 12 }} />
-                <div style={{ display: "flex", gap: 10, marginTop: 12, alignItems: "center", flexWrap: "wrap" }}>
-                  <button onClick={runCustom} disabled={customRunning} style={{ padding: "9px 24px", borderRadius: 8, background: customRunning ? T.textFaint : T.teal, border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: customRunning ? "not-allowed" : "pointer" }}>
-                    {customRunning ? "Running…" : "▶ Run Parser"}
-                  </button>
-                  {customResult && <button onClick={applyCustomResult} style={{ padding: "9px 20px", borderRadius: 8, background: T.green, border: "none", color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" }}>Apply to graph →</button>}
-                  {customErr && <span style={{ fontSize: 13, color: T.rose }}>⚠ {customErr}</span>}
-                </div>
-                {customLogs.length > 0 && (
-                  <div style={{ marginTop: 12, background: "#1E1E2E", borderRadius: 8, padding: 12, maxHeight: 120, overflowY: "auto" }}>
-                    <div style={{ fontSize: 10, color: "#888", textTransform: "uppercase", letterSpacing: .6, marginBottom: 6 }}>Console</div>
-                    {customLogs.map((l, i) => <div key={i} style={{ fontSize: 12, fontFamily: "monospace", color: "#A0C0FF", lineHeight: 1.6 }}>{l}</div>)}
-                  </div>
-                )}
-                {customResult && (
-                  <div style={{ marginTop: 12, background: T.greenLt, border: "1px solid " + T.green + "44", borderRadius: 8, padding: 12 }}>
-                    <div style={{ fontSize: 12, color: T.green, fontWeight: 600, marginBottom: 4 }}>
-                      Preview — {Array.isArray(customResult) ? customResult.length : (customResult.canonicalHyperedges ?? customResult.hyperedges ?? []).length} hyperedges
-                    </div>
-                    <pre style={{ fontSize: 11, fontFamily: "monospace", color: T.text, margin: 0, whiteSpace: "pre-wrap", maxHeight: 100, overflowY: "auto" }}>
-                      {JSON.stringify((Array.isArray(customResult) ? customResult : (customResult.canonicalHyperedges ?? customResult.hyperedges ?? [])).slice(0, 3), null, 2)}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Batch Updates tool */}
-            {advTool === "batch" && (
-              <div style={{ background: T.surface, border: "1px solid " + T.border, borderRadius: 14, padding: 24, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", marginBottom: 16 }}>
-                <div style={{ fontSize: 15, fontWeight: 700, color: T.amber, marginBottom: 12 }}>Batch Updates</div>
-                <div style={{ fontSize: 13, color: T.textDim, marginBottom: 12, padding: "10px 14px", background: T.card, borderRadius: 8, border: "1px solid " + T.border, lineHeight: 1.9 }}>
-                  <strong>Commands:</strong><br />
-                  <code>ADD_HYPEREDGE h5: A, B, C</code> &nbsp;·&nbsp; <code>REMOVE_HYPEREDGE h2</code><br />
-                  <code>ADD_VERTEX h1: D</code> &nbsp;·&nbsp; <code>REMOVE_VERTEX h3: A</code><br />
-                  <code>UPDATE_WEIGHT h4: 2.5</code> &nbsp;·&nbsp; <code>UPDATE_TIME h4: 2027</code> &nbsp;·&nbsp; <code>SET_ATTR h1: priority=high</code><br />
-                  <span style={{ color: T.amber }}>Enable "Apply" to see changes live — the original convert result is always preserved.</span>
-                </div>
-                <textarea rows={8} value={batchText} onChange={e => setBatchText(e.target.value)}
-                  placeholder={"ADD_HYPEREDGE h5: A, B, C\nREMOVE_HYPEREDGE h1\nADD_VERTEX h0: D\nREMOVE_VERTEX h2: A\nUPDATE_WEIGHT h0: 2.5\nUPDATE_TIME h0: 2027\nSET_ATTR h0: priority=high"} style={inputSt} />
-                <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
-                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, color: T.textDim, cursor: "pointer" }}>
-                    <input type="checkbox" checked={applyBatch} onChange={e => setApplyBatch(e.target.checked)} style={{ width: 16, height: 16, accentColor: T.accent }} />
-                    Apply batch commands to current hypergraph
-                  </label>
-                  {batchUpdates.length > 0 && (
-                    <span style={{ fontSize: 13, color: T.textDim }}>
-                      {batchUpdates.filter(u => u.op !== "UNKNOWN").length} valid command{batchUpdates.filter(u => u.op !== "UNKNOWN").length !== 1 ? "s" : ""}
-                      {batchUpdates.filter(u => u.op === "UNKNOWN").length > 0 && <span style={{ color: T.amber }}> · {batchUpdates.filter(u => u.op === "UNKNOWN").length} unknown</span>}
-                    </span>
-                  )}
-                </div>
-                {batchWarnings.length > 0 && applyBatch && (
-                  <div style={{ marginTop: 12, padding: "10px 14px", background: T.amberLt, border: "1px solid " + T.amber + "55", borderRadius: 8 }}>
-                    <div style={{ fontSize: 12, color: T.amber, fontWeight: 600, marginBottom: 4 }}>Warnings</div>
-                    {batchWarnings.map((w, i) => <div key={i} style={{ fontSize: 12, color: T.amber, lineHeight: 1.7 }}>⚠ {w}</div>)}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ── Legend ────────────────────────────────────────────────────────── */}
+        {/* Legend */}
         <div style={{ marginTop: 48, display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 12 }}>
           {[
             { label: "h2v", color: T.accent, desc: "Hyperedge → vertex list." },
-            { label: "v2h", color: T.teal, desc: "Vertex → hyperedge list. Inverted index." },
-            { label: "h2h", color: T.amber, desc: "Hyperedge → neighbors sharing at least one vertex." },
-            { label: "v2v", color: T.purple, desc: "Vertex → vertex co-membership projection." },
+            { label: "v2h", color: T.teal, desc: "Vertex → hyperedge list." },
+            { label: "h2h", color: T.amber, desc: "Hyperedge → neighbors. " },
+            { label: "v2v", color: T.purple, desc: "Vertex → vertex." },
           ].map(({ label, color, desc }) => (
             <div key={label} style={{ padding: 16, background: T.surface, border: "1px solid " + T.border, borderRadius: 12, boxShadow: "0 2px 6px rgba(0,0,0,0.05)" }}>
               <div style={{ fontFamily: "monospace", fontWeight: 800, color, fontSize: 15, marginBottom: 6 }}>{label}</div>
