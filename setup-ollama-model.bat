@@ -3,8 +3,8 @@ setlocal
 title Hypergraph Converter Studio - Setup Ollama Model
 cd /d "%~dp0"
 
-rem Change this value to use a different locally available model.
-set "MODEL_NAME=qwen2.5-coder:1.5b"
+rem Set MODEL_NAME before running to use a different global local model.
+if not defined MODEL_NAME set "MODEL_NAME=qwen3:8b"
 
 echo Checking Ollama...
 where ollama >nul 2>nul
@@ -35,8 +35,8 @@ if errorlevel 1 (
 :done
 echo.
 echo Done. In the dashboard use:
-echo Provider: Ollama
-echo Base URL: http://localhost:11434
+echo Runtime: Ollama
 echo Model: %MODEL_NAME%
+echo Connection: click Connect; the app tries direct Ollama and the local bridge automatically.
 pause
 endlocal

@@ -45,6 +45,9 @@ export function autoRepairMappingSpec(candidate, {
   const repairNotes = [];
   const warnings = [];
   if (!spec) return { spec: null, originalSpec, repairNotes, warnings, changed: false };
+  if (spec.version === 2) {
+    return { spec, originalSpec, repairNotes, warnings, changed: false };
+  }
   if (!parsed && draft) repairNotes.push("Used the deterministic draft because no mapping JSON could be extracted.");
 
   spec.version = spec.version ?? 1;

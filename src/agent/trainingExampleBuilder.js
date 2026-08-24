@@ -57,7 +57,8 @@ export function buildParserTrainingExample({
     parserRunResult: parserRunResult ?? { passed: false, stats: null },
     userAccepted: Boolean(userAccepted),
     localRuntime: {
-      provider: localRuntime?.provider ?? "none",
+      runtime: localRuntime?.runtime ?? "ollama",
+      activeTransport: localRuntime?.activeTransport ?? null,
       baseUrlType: "local",
       model: localRuntime?.model ?? "",
     },

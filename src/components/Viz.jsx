@@ -1,15 +1,50 @@
-import { useState, useCallback, useMemo, useRef, useEffect } from "react";
+﻿import { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import { T, PALETTE } from "../theme.js";
 import { vcmp } from "../utils/parsers.js";
+import { arrayMax } from "../utils/numeric.js";
 
-export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, componentColors }) {
+export default function Viz({
+  hyperedges,
+  vizLimit,
+  setVizLimit,
+  algoHighlight,
+  componentColors,
+  controlledViewMode,
+  onViewModeChange,
+  controlledLayout,
+  onLayoutChange,
+  controlledSearch,
+  onSearchChange,
+  resetSignal = 0,
+  reheatSignal = 0,
+  exportPngSignal = 0,
+  onSelectionChange,
+}) {
   const canvasRef = useRef(null); const stateRef = useRef(null); const animRef = useRef(null);
+  const lastResetSignalRef = useRef(resetSignal);
+  const lastReheatSignalRef = useRef(reheatSignal);
+  const lastExportPngSignalRef = useRef(exportPngSignal);
   const [info, setInfo] = useState(null);
   const [selHE, setSelHE] = useState(null); const [selV, setSelV] = useState(null);
   const [zoom, setZoom] = useState(100);
-  const [search, setSearch] = useState("");
-  const [layout, setLayout] = useState("force");
-  const [viewMode, setViewMode] = useState("hypergraph"); // "hypergraph" | "linegraph"
+  const [internalSearch, setInternalSearch] = useState("");
+  const [internalLayout, setInternalLayout] = useState("force");
+  const [internalViewMode, setInternalViewMode] = useState("hypergraph"); // "hypergraph" | "linegraph"
+  const search = controlledSearch ?? internalSearch;
+  const layout = controlledLayout ?? internalLayout;
+  const viewMode = controlledViewMode ?? internalViewMode;
+  const setSearchValue = useCallback(value => {
+    if (controlledSearch === undefined) setInternalSearch(value);
+    onSearchChange?.(value);
+  }, [controlledSearch, onSearchChange]);
+  const setLayoutValue = useCallback(value => {
+    if (controlledLayout === undefined) setInternalLayout(value);
+    onLayoutChange?.(value);
+  }, [controlledLayout, onLayoutChange]);
+  const setViewModeValue = useCallback(value => {
+    if (controlledViewMode === undefined) setInternalViewMode(value);
+    onViewModeChange?.(value);
+  }, [controlledViewMode, onViewModeChange]);
 
   const he = useMemo(() => hyperedges.slice(0, vizLimit), [hyperedges, vizLimit]);
   const verts = useMemo(() => [...new Set(he.flatMap(h => h.vertices))], [he]);
@@ -43,8 +78,32 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
     const DPR = window.devicePixelRatio || 1, W = canvas.offsetWidth, H = 520;
     canvas.width = W * DPR; canvas.height = H * DPR; canvas.style.height = H + "px";
     const ctx = canvas.getContext("2d"); ctx.scale(DPR, DPR);
-    const nodes = initPos(W, H);
-    stateRef.current = { nodes, transform: { x: 0, y: 0, s: 1 }, drag: null, pan: null, alpha: layout === "force" ? 1.0 : 0.0 };
+    // Merge into the existing simulation rather than rebuilding it from
+    // scratch on every data change. A batch update (add/remove a vertex or
+    // hyperedge) should nudge the existing visualization, not replace it:
+    // vertices that were already on the canvas keep their position, and
+    // the user's current pan/zoom is left alone. A full re-init only
+    // happens on first mount or when the person explicitly picks a
+    // different layout.
+    const prev = stateRef.current;
+    const isFreshLayout = !prev || prev.layoutKind !== layout;
+    const placed = initPos(W, H); // candidate positions, used only for vertices with no prior position
+    const nodes = isFreshLayout ? placed : {};
+    if (!isFreshLayout) {
+      verts.forEach(v => { nodes[v] = prev.nodes[v] ?? placed[v]; });
+    }
+
+    stateRef.current = {
+      nodes,
+      transform: prev?.transform ?? { x: 0, y: 0, s: 1 },
+      drag: null,
+      pan: null,
+      // A brand-new layout gets the full force reheat; merging new/removed
+      // vertices into an existing layout only needs a gentle simmer so new
+      // nodes settle in without violently reshuffling everything else.
+      alpha: isFreshLayout ? (layout === "force" ? 1.0 : 0.0) : (layout === "force" ? 0.3 : 0.0),
+      layoutKind: layout,
+    };
     let live = true;
 
     function draw() {
@@ -76,8 +135,8 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
           const color = PALETTE[i % PALETTE.length];
           const selected = hiHEs.has(h.id), dimmed = anySelect && !selected;
           const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
-          const rx = Math.max(28, Math.max(...pts.map(p => Math.abs(p.x - cx))) + 28);
-          const ry = Math.max(28, Math.max(...pts.map(p => Math.abs(p.y - cy))) + 28);
+          const rx = Math.max(28, arrayMax(pts.map(p => Math.abs(p.x - cx))) + 28);
+          const ry = Math.max(28, arrayMax(pts.map(p => Math.abs(p.y - cy))) + 28);
           ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 2 * Math.PI);
           ctx.fillStyle = color + (dimmed ? "08" : selected ? "22" : "12"); ctx.fill();
           ctx.strokeStyle = color + (dimmed ? "22" : selected ? "EE" : "66");
@@ -133,7 +192,7 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
     }
     animRef.current = requestAnimationFrame(draw);
     return () => { live = false; cancelAnimationFrame(animRef.current); };
-  }, [he, v2vEdges, selHE, selV, searchHit, layout, viewMode, initPos, algoHighlight, componentColors]);
+  }, [he, verts, v2vEdges, selHE, selV, searchHit, layout, viewMode, initPos, algoHighlight, componentColors]);
 
   function toWorld(cx, cy) { const t = stateRef.current?.transform || { x: 0, y: 0, s: 1 }; return { wx: (cx - t.x) / t.s, wy: (cy - t.y) / t.s }; }
   function hitNode(wx, wy) { const s = stateRef.current; if (!s) return null; let best = null, bd = Infinity; Object.values(s.nodes).forEach(n => { const d = Math.hypot(n.x - wx, n.y - wy); if (d < 18 / s.transform.s && d < bd) { bd = d; best = n; } }); return best; }
@@ -149,7 +208,7 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
       if (hit) { const inHEs = he.filter(h => h.vertices.map(String).includes(String(hit.id))); setInfo({ x: cx, y: cy, title: String(hit.id), lines: ["degree: " + inHEs.length, "in: " + (inHEs.map(h => h.id).join(", ") || "none")] }); }
       else if (viewMode === "hypergraph") {
         let found = null, minR = Infinity;
-        he.forEach(h => { const pts = h.vertices.map(v => stateRef.current?.nodes[v]).filter(Boolean); if (!pts.length) return; const cx2 = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy2 = pts.reduce((s, p) => s + p.y, 0) / pts.length; const rx = Math.max(28, Math.max(...pts.map(p => Math.abs(p.x - cx2))) + 28), ry = Math.max(28, Math.max(...pts.map(p => Math.abs(p.y - cy2))) + 28); const ex = (wx - cx2) / rx, ey = (wy - cy2) / ry; if (ex * ex + ey * ey <= 1 && rx + ry < minR) { minR = rx + ry; found = h; } });
+        he.forEach(h => { const pts = h.vertices.map(v => stateRef.current?.nodes[v]).filter(Boolean); if (!pts.length) return; const cx2 = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy2 = pts.reduce((s, p) => s + p.y, 0) / pts.length; const rx = Math.max(28, arrayMax(pts.map(p => Math.abs(p.x - cx2))) + 28), ry = Math.max(28, arrayMax(pts.map(p => Math.abs(p.y - cy2))) + 28); const ex = (wx - cx2) / rx, ey = (wy - cy2) / ry; if (ex * ex + ey * ey <= 1 && rx + ry < minR) { minR = rx + ry; found = h; } });
         if (found) { const ls = ["cardinality: " + found.vertices.length, "vertices: " + found.vertices.join(", ")]; if (found.time != null) ls.push("time: " + found.time); if (found.weight && found.weight !== 1) ls.push("weight: " + found.weight); setInfo({ x: cx, y: cy, title: found.id, lines: ls }); }
         else setInfo(null);
       } else setInfo(null);
@@ -161,11 +220,30 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
   function reset() { const s = stateRef.current; if (s) { s.transform = { x: 0, y: 0, s: 1 }; s.alpha = 0.8; } setZoom(100); setSelHE(null); setSelV(null); }
   function reheat() { const s = stateRef.current; if (s) s.alpha = 1.0; }
   function downloadPNG() { const c = canvasRef.current; if (!c) return; const a = document.createElement("a"); a.href = c.toDataURL("image/png"); a.download = "hypergraph.png"; a.click(); }
+  useEffect(() => {
+    if (resetSignal === lastResetSignalRef.current) return;
+    lastResetSignalRef.current = resetSignal;
+    reset();
+  }, [resetSignal]);
+  useEffect(() => {
+    if (reheatSignal === lastReheatSignalRef.current) return;
+    lastReheatSignalRef.current = reheatSignal;
+    reheat();
+  }, [reheatSignal]);
+  useEffect(() => {
+    if (exportPngSignal === lastExportPngSignalRef.current) return;
+    lastExportPngSignalRef.current = exportPngSignal;
+    downloadPNG();
+  }, [exportPngSignal]);
   const selInfo = useMemo(() => {
     if (selHE != null) { const h = he.find(x => x.id === selHE); if (!h) return null; const attrs = [["vertices", h.vertices.join(", ")], ["cardinality", String(h.vertices.length)]]; if (h.time != null) attrs.push(["time", String(h.time)]); if (h.weight && h.weight !== 1) attrs.push(["weight", String(h.weight)]); return { type: "hyperedge", id: h.id, attrs }; }
     if (selV != null) { const inHEs = he.filter(h => h.vertices.map(String).includes(String(selV))); return { type: "vertex", id: String(selV), attrs: [["degree", String(inHEs.length)], ["in", inHEs.map(h => h.id).join(", ") || "none"]] }; }
     return null;
   }, [selHE, selV, he]);
+
+  useEffect(() => {
+    onSelectionChange?.(selInfo ? { type: selInfo.type, id: String(selInfo.id) } : null);
+  }, [onSelectionChange, selInfo]);
 
   const btnBase = (active, color = T.teal) => ({ padding: "4px 10px", borderRadius: 7, fontSize: 12, fontWeight: active ? 700 : 400, border: "1px solid " + (active ? color : T.border), background: active ? color + "18" : "transparent", color: active ? color : T.textDim, cursor: "pointer" });
 
@@ -181,14 +259,14 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span style={{ fontSize: 13, color: T.textDim }}>view</span>
           {[["hypergraph", "Hypergraph"], ["linegraph", "Line Graph"]].map(([id, label]) => (
-            <button key={id} onClick={() => setViewMode(id)} style={btnBase(viewMode === id, T.accent)}>{label}</button>
+            <button key={id} onClick={() => setViewModeValue(id)} style={btnBase(viewMode === id, T.accent)}>{label}</button>
           ))}
         </div>
         {/* Layout */}
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span style={{ fontSize: 13, color: T.textDim }}>layout</span>
           {[["force", "Force"], ["circular", "Circular"], ["grid", "Grid"]].map(([id, label]) => (
-            <button key={id} onClick={() => setLayout(id)} style={btnBase(layout === id, T.teal)}>{label}</button>
+            <button key={id} onClick={() => setLayoutValue(id)} style={btnBase(layout === id, T.teal)}>{label}</button>
           ))}
         </div>
         {/* Show N */}
@@ -208,8 +286,8 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
       </div>
       {/* Search */}
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search vertex…" style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid " + (searchHit ? T.accent : T.border), fontSize: 13, fontFamily: "monospace", outline: "none", width: 220, background: searchHit ? T.accentLt : T.surface, color: T.text }} />
-        {search && <button onClick={() => setSearch("")} style={{ fontSize: 12, color: T.textDim, background: "none", border: "none", cursor: "pointer" }}>✕</button>}
+        <input value={search} onChange={e => setSearchValue(e.target.value)} placeholder="Search vertex…" style={{ padding: "7px 14px", borderRadius: 8, border: "1px solid " + (searchHit ? T.accent : T.border), fontSize: 13, fontFamily: "monospace", outline: "none", width: 220, background: searchHit ? T.accentLt : T.surface, color: T.text }} />
+        {search && <button onClick={() => setSearchValue("")} style={{ fontSize: 12, color: T.textDim, background: "none", border: "none", cursor: "pointer" }}>✕</button>}
         {searchHit && <span style={{ fontSize: 12, color: T.accent, fontWeight: 600 }}>Found: {String(searchHit)}</span>}
         <span style={{ fontSize: 12, color: T.textFaint, marginLeft: "auto" }}>scroll=zoom · drag canvas=pan · drag node=move · click=select</span>
       </div>
@@ -237,3 +315,4 @@ export default function Viz({ hyperedges, vizLimit, setVizLimit, algoHighlight, 
     </div>
   );
 }
+

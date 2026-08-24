@@ -1,4 +1,4 @@
-import { buildAdjacencyList, getAllVertices } from "./graphModel.js";
+﻿import { buildAdjacencyList, getAllVertices } from "./graphModel.js";
 import { traverse } from "./traversal.js";
 import { PALETTE } from "../theme.js";
 
@@ -44,3 +44,4 @@ export function runConnectedComponents(hyperedges) {
     count: components.length,
   };
 }
+

@@ -1,6 +1,8 @@
 // Batch-update mini-language: ADD_HYPEREDGE, ADD_VERTEX, REMOVE_VERTEX, UPDATE_WEIGHT, UPDATE_TIME, SET_ATTR.
 
 import { cleanToken, extractMeta, tok } from "./parsers.js";
+import { applyGraphMutationPlan } from "../graph/graphMutationEngine.js";
+import { createMutationPlan } from "../graph/graphMutationValidator.js";
 
 export function parseBatchUpdates(text) {
   const updates = [];
@@ -58,19 +60,66 @@ export function parseBatchUpdates(text) {
 
 export function applyBatchUpdates(baseHyperedges, updates) {
   const warnings = [];
-  const map = new Map(baseHyperedges.map(h => [h.id, { ...h, vertices: [...h.vertices] }]));
-  for (const u of updates) {
-    if (u.op === "UNKNOWN") { warnings.push(u.warning); continue; }
-    if (u.op === "ADD_HYPEREDGE") { map.set(u.id, { id: u.id, vertices: [...new Set(u.vertices)], time: u.time ?? null, weight: u.weight ?? 1 }); continue; }
-    if (u.op === "_UPDATE_REPLACE") { map.set(u.id, { id: u.id, vertices: u.vertices, time: u.time ?? null, weight: u.weight ?? 1 }); continue; }
-    if (u.op === "REMOVE_HYPEREDGE") { if (!map.has(u.id)) { warnings.push(`Cannot remove missing hyperedge "${u.id}".`); continue; } map.delete(u.id); continue; }
-    if (u.op === "ADD_VERTEX") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot add vertex to missing "${u.id}".`); continue; } h.vertices = [...new Set([...h.vertices, u.vertex])]; continue; }
-    if (u.op === "REMOVE_VERTEX") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot remove vertex from missing "${u.id}".`); continue; } h.vertices = h.vertices.filter(v => String(v) !== String(u.vertex)); if (!h.vertices.length) { warnings.push(`"${u.id}" became empty and was removed.`); map.delete(u.id); } continue; }
-    if (u.op === "UPDATE_WEIGHT") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot update weight on missing "${u.id}".`); continue; } h.weight = u.weight; continue; }
-    if (u.op === "UPDATE_TIME") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot update time on missing "${u.id}".`); continue; } h.time = u.time; continue; }
-    if (u.op === "SET_ATTR") { const h = map.get(u.id); if (!h) { warnings.push(`Cannot set attr on missing "${u.id}".`); continue; } h.attributes = { ...(h.attributes || {}), [u.key]: u.value }; continue; }
+  const operations = batchUpdatesToMutationOperations(updates, { warnings, emptyHyperedgePolicy: "remove_empty" });
+  const plan = createMutationPlan({ operations, source: "batch_preview", summary: "Batch update preview" });
+  const result = applyGraphMutationPlan(baseHyperedges, plan, {});
+  if (!result.ok) return { hyperedges: baseHyperedges, warnings: [...warnings, ...result.errors] };
+  return { hyperedges: result.hyperedges, warnings: [...warnings, ...result.warnings] };
+}
+
+export function batchUpdatesToMutationOperations(updates, { warnings = [], emptyHyperedgePolicy = "ask" } = {}) {
+  const operations = [];
+  for (const update of updates ?? []) {
+    if (update.op === "UNKNOWN") {
+      warnings.push(update.warning);
+      continue;
+    }
+    if (update.op === "ADD_HYPEREDGE") {
+      operations.push({
+        type: "ADD_HYPEREDGE",
+        hyperedgeId: update.id,
+        vertices: update.vertices,
+        time: update.time ?? null,
+        weight: Number(update.weight ?? 1),
+      });
+      continue;
+    }
+    if (update.op === "_UPDATE_REPLACE") {
+      operations.push({ type: "REMOVE_HYPEREDGE", hyperedgeId: update.id });
+      operations.push({
+        type: "ADD_HYPEREDGE",
+        hyperedgeId: update.id,
+        vertices: update.vertices,
+        time: update.time ?? null,
+        weight: Number(update.weight ?? 1),
+      });
+      continue;
+    }
+    if (update.op === "REMOVE_HYPEREDGE") {
+      operations.push({ type: "REMOVE_HYPEREDGE", hyperedgeId: update.id });
+      continue;
+    }
+    if (update.op === "ADD_VERTEX") {
+      operations.push({ type: "ADD_INCIDENCE", hyperedgeId: update.id, vertexId: update.vertex });
+      continue;
+    }
+    if (update.op === "REMOVE_VERTEX") {
+      operations.push({ type: "REMOVE_INCIDENCE", hyperedgeId: update.id, vertexId: update.vertex, emptyHyperedgePolicy });
+      continue;
+    }
+    if (update.op === "UPDATE_WEIGHT") {
+      operations.push({ type: "SET_HYPEREDGE_WEIGHT", hyperedgeId: update.id, weight: update.weight });
+      continue;
+    }
+    if (update.op === "UPDATE_TIME") {
+      operations.push({ type: "SET_HYPEREDGE_TIME", hyperedgeId: update.id, time: update.time });
+      continue;
+    }
+    if (update.op === "SET_ATTR") {
+      operations.push({ type: "SET_HYPEREDGE_ATTRIBUTE", hyperedgeId: update.id, key: update.key, value: update.value });
+    }
   }
-  return { hyperedges: [...map.values()], warnings };
+  return operations;
 }
 
 // Auto-detect

@@ -1,4 +1,7 @@
 import { DATASET_MAPPING_SPEC_SCHEMA } from "./datasetMappingSpec.js";
+import { DATASET_INTERPRETATION_DRAFT_SCHEMA } from "./datasetInterpretationDraftSchema.js";
+import { DATASET_MAPPING_PATCH_SCHEMA } from "./datasetMappingPatchSchema.js";
+import { GRAPH_MUTATION_DRAFT_SCHEMA } from "./graphMutationDraftSchema.js";
 
 const STRING_ARRAY = { type: "array", items: { type: "string" } };
 const FILE_ROLE = {
@@ -33,6 +36,9 @@ const FILE_ROLE = {
 const SCHEMAS = {
   generate_mapping_spec: DATASET_MAPPING_SPEC_SCHEMA,
   repair_mapping_spec: DATASET_MAPPING_SPEC_SCHEMA,
+  plan_dataset_interpretation: DATASET_INTERPRETATION_DRAFT_SCHEMA,
+  plan_dataset_mapping_patch: DATASET_MAPPING_PATCH_SCHEMA,
+  plan_graph_mutation: GRAPH_MUTATION_DRAFT_SCHEMA,
   analyze_file_roles: {
     type: "object",
     additionalProperties: false,

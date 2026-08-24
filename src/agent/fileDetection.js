@@ -1,4 +1,4 @@
-const FORMAT_DETAILS = {
+﻿const FORMAT_DETAILS = {
   simple: { routeId: "h2v", label: "H2V / Simple" },
   cornell: { routeId: "cornell", label: "Cornell / SNAP" },
   incidence: { routeId: "incidence", label: "Incidence Edge List" },
@@ -252,3 +252,4 @@ export function detectUploadedFiles(files, detectTextFormat) {
 export function getFormatDetails(formatId) {
   return FORMAT_DETAILS[formatId] ?? null;
 }
+

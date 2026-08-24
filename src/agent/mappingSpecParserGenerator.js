@@ -1,3 +1,7 @@
+import { ensureDatasetMappingSpecV2 } from "./datasetMappingMigration.js";
+import { buildTransformationPlanFromMapping } from "./transformationPlan.js";
+import { compileTransformationPlanToParser } from "./transformationPlanCompiler.js";
+
 function embedded(value) {
   return JSON.stringify(value).replace(/</g, "\\u003c");
 }
@@ -7,6 +11,20 @@ function fileByRole(spec, roles) {
 }
 
 export function generateParserFromMappingSpec(spec) {
+  if (spec?.version === 2) {
+    const migrated = ensureDatasetMappingSpecV2(spec);
+    if (!migrated.ok) return { ok: false, error: migrated.errors.join(" ") };
+    const planResult = buildTransformationPlanFromMapping(migrated.spec);
+    if (!planResult.ok) return { ok: false, error: planResult.error };
+    const compiled = compileTransformationPlanToParser(planResult.plan);
+    if (!compiled.ok) return compiled;
+    return {
+      ...compiled,
+      transformationPlan: planResult.plan,
+      transformationPlanDescription: planResult.plan.steps?.length ? planResult.plan : null,
+    };
+  }
+
   if (["csr", "csc", "cornell_snap"].includes(spec.datasetType)) {
     return {
       ok: false,

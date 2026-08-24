@@ -1,4 +1,6 @@
-import { findExportPreview, findRoute } from "./routeRegistry.js";
+﻿import { findExportPreview, findRoute } from "./routeRegistry.js";
+
+import { helpSeekingTopic, isHelpSeekingQuestionText } from "./deterministicNlu/helpSeekingGuards.js";
 
 const normalize = text => String(text ?? "")
   .toLowerCase()
@@ -14,6 +16,9 @@ export function classifyIntent(text) {
   const result = { intent: "unknown", normalized, route, exportPreview };
 
   if (!normalized) return result;
+  if (isHelpSeekingQuestionText(raw)) {
+    return { ...result, intent: "help_query", helpTopic: helpSeekingTopic(raw) };
+  }
 
   // Never guess the target of short destructive or executable commands.
   if (/^(clear|delete|remove|reset) (this|it|that)(?: please)?[.!?]*$/.test(normalized)) {
@@ -84,39 +89,38 @@ export function classifyIntent(text) {
     return { ...result, intent: "use_mapping_workflow" };
   }
 
-  const mentionsLlamaCpp = /\bllama(?:\.|\s*)cpp\b/.test(normalized);
-  if (mentionsLlamaCpp && /\b(use|enable|select|set provider to|turn on)\b/.test(normalized)) {
-    return { ...result, intent: "local_model_use_llamacpp", provider: "llama-cpp" };
+  if (/\b(github pages setup|github pages help|deployed setup|deployment help)\b.*\b(model|ollama|runtime|bridge)?\b/.test(normalized)) {
+    return { ...result, intent: "local_runtime_setup_help" };
   }
-  if (mentionsLlamaCpp && /\bstatus\b/.test(normalized)) {
-    return { ...result, intent: "local_model_status", provider: "llama-cpp" };
+  if (/\b(run|show|open|perform)\b.*\b(runtime|local model|ollama)?\s*diagnostics\b|\bruntime diagnostics\b/.test(normalized)) {
+    return { ...result, intent: "local_runtime_diagnostics" };
   }
-  if (mentionsLlamaCpp && /\btest\b/.test(normalized)) {
-    return { ...result, intent: "local_model_test", provider: "llama-cpp" };
+  if (/\btest\b.*\bbridge\b|\blocal runtime bridge\b.*\btest\b/.test(normalized)) {
+    return { ...result, intent: "local_runtime_test_bridge" };
   }
-  if (mentionsLlamaCpp && /\blist\b.*\bmodels?\b/.test(normalized)) {
-    return { ...result, intent: "local_model_list", provider: "llama-cpp" };
+  if (/\btest\b.*\bsimple generation\b|\bgeneration test\b/.test(normalized)) {
+    return { ...result, intent: "local_runtime_test_generation" };
   }
-  if (mentionsLlamaCpp && /\b(generate|create)\b.*\bparser\b/.test(normalized)) {
-    return { ...result, intent: "local_model_generate_parser", provider: "llama-cpp" };
+  if (/\btest\b.*\bdirect ollama\b/.test(normalized)) {
+    return { ...result, intent: "local_runtime_test_direct_ollama" };
   }
-  if (mentionsLlamaCpp && /\b(explain|analy[sz]e|identify)\b.*\b(files?|file roles?)\b/.test(normalized)) {
-    return { ...result, intent: "local_model_analyze_roles", provider: "llama-cpp" };
-  }
-  if (mentionsLlamaCpp && /\brepair\b.*\bparser\b/.test(normalized)) {
-    return { ...result, intent: "local_model_repair_parser", provider: "llama-cpp" };
+  if (/\b(use|prefer|try)\b.*\bollama\b.*\bbridge\b|\bprefer\b.*\bbridge\b/.test(normalized)) {
+    return { ...result, intent: "local_model_reconnect_bridge" };
   }
 
-  if (/\b(disable|turn off|stop)\b.*\blocal model(?: assist)?\b/.test(normalized)) {
+  if (/\b(disconnect|disable|turn off|stop)\b.*\blocal (?:model|assistant)(?: assist)?\b/.test(normalized)) {
     return { ...result, intent: "local_model_disable" };
   }
-  if (/\blocal model status\b|\bstatus of (?:the )?local model\b/.test(normalized)) {
+  if (/\blocal (?:model|assistant) status\b|\bstatus of (?:the )?local (?:model|assistant)\b|\bshow\b.*\bconnection details\b/.test(normalized)) {
     return { ...result, intent: "local_model_status" };
+  }
+  if (/\b(?:connect|reconnect)\b.*\b(?:ollama|local model|local assistant|model)\b|\bconnect\b|\breconnect\b/.test(normalized)) {
+    return { ...result, intent: "local_model_connect" };
   }
   if (/\btest\b.*\b(ollama|local model|model connection)\b|\btest ollama connection\b/.test(normalized)) {
     return { ...result, intent: "local_model_test" };
   }
-  if (/\blist\b.*\b(local )?models\b|\bshow ollama models\b/.test(normalized)) {
+  if (/\b(?:is|check|verify|list|show)\b.*\bqwen3:8b\b.*\b(installed|available|present|models?)\b|\blist\b.*\b(local )?models\b|\bshow ollama models\b/.test(normalized)) {
     return { ...result, intent: "local_model_list" };
   }
   const modelName = raw.match(/^use model\s+(.+?)[.!?]*$/i);
@@ -141,6 +145,28 @@ export function classifyIntent(text) {
 
   if (/\b(clear|reset|remove|delete)\b.*\b(graph|hypergraph|current graph)\b|\bclear graph\b/.test(normalized)) {
     return { ...result, intent: "clear_graph_request" };
+  }
+  if (/\b(batch updates?|update operations?)\b|\bapply\b.*\bupdates?\b/.test(normalized)) {
+    return { ...result, intent: "batch_updates_placeholder" };
+  }
+  if (/\b(freeform|natural language input|nlp input|nlp conversion)\b/.test(normalized)) {
+    return { ...result, intent: "freeform_placeholder" };
+  }
+  if (/\b(ai prompt|llm prompt|external ai prompt|claude prompt|chatgpt prompt|gemini prompt|prompt for (?:claude|chatgpt|gemini)|generate (?:a )?prompt)\b/.test(normalized)) {
+    return { ...result, intent: "external_ai_prompt" };
+  }
+  if (/\b(show|open|display|view)\b.*\b(?:h2v\/v2h|h2v|v2h|h2h|v2v)?\s*mappings?\b/.test(normalized)) {
+    return { ...result, intent: "show_mappings" };
+  }
+  if (/\b(show|open|display|view)\b.*\bgraph preview\b|\bvisuali[sz]e\b.*\bgraph\b/.test(normalized)) {
+    return { ...result, intent: "show_graph_preview" };
+  }
+  if (/\b(show|open|display|view)\b.*\bexports?\b|\bopen export options\b|\bwhat formats can i export\b/.test(normalized)) {
+    return { ...result, intent: "show_exports" };
+  }
+  if (/\b(export|convert|download|save|output|make)\b.*\bedge list\b/.test(normalized)
+    && !/\b(incidence|bipartite|clique|pairwise|graph edge list|size[- ]?two)\b/.test(normalized)) {
+    return { ...result, intent: "ambiguous_edge_list_export" };
   }
   if (/\b(apply|load|use)\b.*\b(custom )?parser result\b|\bapply result\b/.test(normalized)) {
     return { ...result, intent: "apply_custom_parser_request" };
@@ -241,3 +267,4 @@ export function classifyIntent(text) {
 
   return result;
 }
+

@@ -1,16 +1,30 @@
 import { validateDatasetMappingSpec } from "./mappingSpecValidator.js";
+import { validateDatasetMappingSpecV2 } from "./datasetMappingSpecV2Validator.js";
 
 function unique(values) {
   return [...new Set((values ?? []).filter(Boolean))];
 }
 
 export function validateMappingWithSeverity(candidate, context = {}) {
-  const validation = validateDatasetMappingSpec(candidate, context);
+  const parsedCandidate = typeof candidate === "string"
+    ? (() => {
+      try { return JSON.parse(candidate); } catch { return candidate; }
+    })()
+    : candidate;
+  const validation = parsedCandidate?.version === 2
+    ? validateDatasetMappingSpecV2(parsedCandidate, {
+      batchId: context.batch?.id,
+      batchVersion: context.batch?.version,
+      groupingRevision: context.batch?.groupingRevision ?? 0,
+      fileProfiles: context.batch?.datasetProfile?.files ?? [],
+    })
+    : validateDatasetMappingSpec(candidate, context);
   const spec = validation.spec;
   const fatalErrors = unique(validation.errors);
   const repairableErrors = unique(validation.repairableErrors);
   const warnings = unique([
     ...(validation.validationWarnings ?? []),
+    ...(validation.warnings ?? []),
     ...(spec?.warnings ?? []),
     ...(context.autoRepairWarnings ?? []),
     ...(typeof spec?.confidence === "number" && spec.confidence < 0.6

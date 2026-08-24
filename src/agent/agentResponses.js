@@ -1,8 +1,8 @@
-import { getRouteById } from "./routeRegistry.js";
+﻿import { getRouteById } from "./routeRegistry.js";
 
-export const UNKNOWN_RESPONSE = "I can route H2V, V2H, CSR, CSC, JSON, Cornell/SNAP, Custom Parser, visualizations, and exports. For file batches, try “Infer mapping without model”, “Auto-repair mapping”, “Show repair notes”, or “Generate parser from repaired mapping”. Optional local-runtime commands include “Use llama.cpp” and “Test llama.cpp connection”.";
+export const UNKNOWN_RESPONSE = "I can route H2V, V2H, CSR, CSC, JSON, Cornell/SNAP, Custom Parser, visualizations, and exports. For file batches, try \"Infer mapping without model\", \"Auto-repair mapping\", \"Show repair notes\", or \"Generate parser from repaired mapping\". Optional Ollama commands include \"Connect local assistant\", \"Run diagnostics\", and \"Is qwen3:8b installed?\".";
 
-export const HELP_RESPONSE = "I use deterministic rules to control this dashboard. I can explain formats, switch routes, show graph stats, guide active upload batches, and—with confirmation—run or apply a custom parser or clear the graph. Optional Ollama or llama.cpp assistance can analyze bounded active-batch previews and draft parser code, but it never runs or changes the graph automatically.";
+export const HELP_RESPONSE = "I use deterministic rules to control this dashboard. I can explain formats, switch routes, show graph stats, guide active upload batches, and—with confirmation—run or apply a custom parser or clear the graph. Optional Ollama assistance can analyze bounded active-batch previews and draft parser code, but it never runs or changes the graph automatically.";
 
 export function explainRoute(routeId) {
   return getRouteById(routeId)?.guidance ?? UNKNOWN_RESPONSE;
@@ -32,7 +32,7 @@ export function uploadGuidance(state, route) {
   if (route?.id === "cornell") {
     return "For Cornell / SNAP data, upload nverts.txt and simplices.txt in their separate fields; times.txt is optional. Then click Convert and compare the graph counts.";
   }
-  return `For ${selected}, choose the matching route, use “upload file” above its text area, then click Convert. Auto-detect can help for a pasted single-file format. After a second upload, re-run Convert and verify that the graph counts changed.`;
+  return `For ${selected}, choose the matching route, use "upload file" above its text area, then click Convert. Auto-detect can help for a pasted single-file format. After a second upload, re-run Convert and verify that the graph counts changed.`;
 }
 
 export function diagnosticsResponse(state) {
@@ -50,4 +50,5 @@ export function diagnosticsResponse(state) {
 
 export const EXPORT_GUIDANCE = "Load and convert a graph first, then open Export to preview H2V, V2H, H2H, canonical JSON, incidence CSV, CSR JSON/CSV, and other generated formats. Selecting a preview is safe; starting a download remains a separate manual action.";
 
-export const VISUALIZATION_GUIDANCE = "The graph preview appears after a successful conversion. Use the limit controls to cap visible hyperedges, choose force/circular/bipartite layout, search vertices, scroll to zoom, and drag to pan.";
+export const VISUALIZATION_GUIDANCE = "The graph preview appears after a successful conversion. Use the limit controls to cap visible hyperedges, choose force/circular/grid layout, search vertices, scroll to zoom, and drag to pan.";
+

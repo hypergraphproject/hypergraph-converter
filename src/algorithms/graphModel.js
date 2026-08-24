@@ -1,3 +1,5 @@
+import { buildTwoSectionProjection, PROJECTION_WEIGHT_POLICIES } from "./projection.js";
+
 // Converts a hypergraph (list of hyperedges) into a plain vertex-adjacency
 // map so that ordinary vertex-level graph algorithms (BFS, DFS, connected
 // components, and anything added later) can run on it without knowing
@@ -18,16 +20,11 @@ export function buildAdjacencyList(hyperedges) {
     if (!adjacency.has(key)) adjacency.set(key, new Set());
     return adjacency.get(key);
   };
-  for (const h of hyperedges ?? []) {
-    const verts = (h.vertices ?? []).map(String);
-    // Every vertex gets an entry even if it has no co-members (isolated in this edge).
-    verts.forEach(ensure);
-    for (let i = 0; i < verts.length; i++) {
-      for (let j = i + 1; j < verts.length; j++) {
-        ensure(verts[i]).add(verts[j]);
-        ensure(verts[j]).add(verts[i]);
-      }
-    }
+  const projection = buildTwoSectionProjection(hyperedges, { weightPolicy: PROJECTION_WEIGHT_POLICIES.UNWEIGHTED });
+  projection.vertices.forEach(ensure);
+  for (const edge of projection.edges) {
+    ensure(edge.src).add(edge.dst);
+    ensure(edge.dst).add(edge.src);
   }
   return adjacency;
 }
@@ -42,8 +39,44 @@ export function getAllVertices(hyperedges) {
   for (const h of hyperedges ?? []) {
     for (const v of h.vertices ?? []) {
       const key = String(v);
-      if (!seen.has(key)) { seen.add(key); out.push(key); }
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(key);
+      }
     }
   }
   return out;
+}
+
+/**
+ * Builds a weighted 2-section adjacency map for algorithms (Dijkstra) that
+ * need an edge cost rather than just connectivity. Each hyperedge's `weight`
+ * becomes the cost of every pairwise edge it induces; when two vertices
+ * co-occur in more than one hyperedge, the cheapest of those hyperedges wins.
+ *
+ * Dijkstra requires non-negative costs. Zero is valid; missing, negative, and
+ * non-numeric weights are replaced with a default cost of 1 and reported as
+ * warnings so shortest-path answers are never silently based on bad weights.
+ *
+ * @param {Array<{id: string, vertices: Array<string|number>, weight?: number}>} hyperedges
+ * @returns {{ adjacency: Map<string, Map<string, number>>, warnings: string[], weightPolicy: string }}
+ */
+export function buildWeightedAdjacency(hyperedges) {
+  const adjacency = new Map();
+  const ensure = v => {
+    const key = String(v);
+    if (!adjacency.has(key)) adjacency.set(key, new Map());
+    return adjacency.get(key);
+  };
+
+  const projection = buildTwoSectionProjection(hyperedges, {
+    weightPolicy: PROJECTION_WEIGHT_POLICIES.MIN_HYPEREDGE_WEIGHT,
+    defaultWeight: 1,
+  });
+  projection.vertices.forEach(ensure);
+  for (const edge of projection.edges) {
+    ensure(edge.src).set(edge.dst, edge.weight);
+    ensure(edge.dst).set(edge.src, edge.weight);
+  }
+  return { adjacency, warnings: projection.warnings, weightPolicy: projection.weightPolicy };
 }

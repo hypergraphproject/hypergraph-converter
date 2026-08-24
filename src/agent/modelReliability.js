@@ -1,4 +1,4 @@
-import { generateWithLocalModel } from "./localModelClient.js";
+﻿import { generateWithLocalModel } from "./localModelClient.js";
 import { buildModelRepairRequest } from "./modelPromptBuilder.js";
 import { validateLocalModelResponse } from "./modelResponseValidator.js";
 
@@ -83,3 +83,4 @@ export async function generateValidatedModelResponse({
     error: `${lastValidation?.message ? `${lastValidation.message}\n` : ""}The local model could not produce a valid ${expectedTask === "generate_custom_parser" ? "parser" : "response"} after ${maxRetries} repair attempts. I did not insert or run parser code.`,
   };
 }
+

@@ -29,7 +29,7 @@ export const ROUTE_REGISTRY = {
     id: "h2h",
     label: "H2H Projection",
     formatId: "h2h",
-    guidance: "H2H describes hyperedge neighbors and their shared vertices, for example: h0: h1[shared: A,B].",
+    guidance: "H2H describes hyperedge neighbors and their shared vertices, for example: h0: h1[shared: A,B]. It is a projection, so it can be lossy compared with original H2V memberships.",
   },
   csr: {
     id: "csr",
@@ -53,7 +53,7 @@ export const ROUTE_REGISTRY = {
     id: "adjlist",
     label: "Adjacency List",
     formatId: "adjlist",
-    guidance: "Adjacency List input uses one node followed by its neighbors, for example: A: B C D.",
+    guidance: "Adjacency List input uses one node followed by its neighbors, for example: A: B C D. Reverse duplicate pairs such as A: B and B: A are treated as one undirected size-two hyperedge.",
   },
   freeform: {
     id: "freeform",
@@ -89,7 +89,7 @@ export const ROUTE_REGISTRY = {
     id: "visualization",
     label: "Visualization",
     virtual: true,
-    guidance: "The graph preview supports force, circular, and bipartite layouts, vertex search, zoom, pan, and a configurable hyperedge limit.",
+    guidance: "The graph preview supports force, circular, and grid layouts, vertex search, zoom, pan, and a configurable hyperedge limit.",
   },
   mappings: {
     id: "mappings",
@@ -137,7 +137,7 @@ const ROUTE_MATCHERS = [
   ["freeform", /\b(freeform|nlp)\b/],
   ["visualization", /\b(visuali[sz](?:e|ation)|show graph|graph preview|zoom|layout)\b/],
   ["stats", /\b(stats?|statistics|how many vertices|how many hyperedges)\b/],
-  ["mappings", /\b(mappings?|downloads?)\b/],
+  ["mappings", /\bmappings?\b/],
   ["export", /\b(export|preview format)\b/],
   ["diagnostics", /\b(diagnos|error|not working|refresh|slow)\w*\b/],
 ];
@@ -165,23 +165,61 @@ export const EXPORT_PREVIEWS = {
 
 const EXPORT_MATCHERS = [
   ["csr_csv", /\bcsr csv\b/],
-  ["csr_json", /\bcsr json\b/],
+  ["csr_json", /\b(?:csr json|compressed sparse row(?: json)?|csr format|csr)\b/],
   ["canonical", /\bcanonical(?: json)?\b/],
   ["full_json", /\bfull json\b/],
-  ["incidence", /\bincidence csv\b/],
+  ["incidence", /\bincidence(?: csv)?\b/],
   ["bipartite", /\bbipartite(?: csv)?\b/],
-  ["clique", /\bclique(?: csv)?\b/],
+  ["clique", /\b(?:clique(?: csv)?|pairwise projection)\b/],
   ["matrix", /\b(?:incidence )?matrix(?: csv)?\b/],
   ["all_txt", /\ball mappings?\b/],
-  ["h2h_txt", /\bh2h(?: text| txt)?\b/],
-  ["v2h_txt", /\bv2h(?: text| txt)?\b/],
-  ["h2v_txt", /\bh2v(?: text| txt)?\b/],
+  ["h2h_txt", /\b(?:h2h|hyperedge[- ]to[- ]hyperedge)(?: text| txt)?\b/],
+  ["v2h_txt", /\b(?:v2h|vertex[- ]to[- ]hyperedge)(?: text| txt)?\b/],
+  ["h2v_txt", /\b(?:h2v|hyperedge[- ]to[- ]vertex)(?: text| txt)?\b/],
 ];
 
-export function findExportPreview(text) {
+export function resolveInputRouteAlias(text) {
   const value = normalize(text);
+  if (!value) return null;
+  const match = ROUTE_MATCHERS.find(([routeId, pattern]) => {
+    const route = ROUTE_REGISTRY[routeId];
+    return route?.formatId && pattern.test(value);
+  });
+  return match ? ROUTE_REGISTRY[match[0]].formatId : null;
+}
+
+export function resolveExportAlias(text) {
+  const value = normalize(text);
+  if (!value) return null;
   const match = EXPORT_MATCHERS.find(([, pattern]) => pattern.test(value));
   return match ? EXPORT_PREVIEWS[match[0]] : null;
+}
+
+function targetExportSegments(text) {
+  const value = normalize(text);
+  if (!value) return [];
+  const segments = [];
+  const patterns = [
+    /\b(?:convert|transform|translate)\b[\s\S]*?\bto\b([\s\S]+)$/i,
+    /\b(?:export|download|save|output|preview)\b[\s\S]*?\b(?:as|to|in)\b([\s\S]+)$/i,
+    /\b(?:give me|show|open|select)\b([\s\S]+)$/i,
+  ];
+  for (const pattern of patterns) {
+    const match = value.match(pattern);
+    if (match?.[1]) segments.push(match[1]);
+  }
+  return segments;
+}
+
+export function findTargetExportPreview(text) {
+  const targetMatch = targetExportSegments(text)
+    .map(segment => resolveExportAlias(segment))
+    .find(Boolean);
+  return targetMatch ?? resolveExportAlias(text);
+}
+
+export function findExportPreview(text) {
+  return resolveExportAlias(text);
 }
 
 export function getRouteById(routeId) {

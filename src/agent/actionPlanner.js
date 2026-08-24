@@ -1,4 +1,4 @@
-import {
+﻿import {
   customParserGuidance,
   diagnosticsResponse,
   explainRoute,
@@ -10,6 +10,7 @@ import {
   uploadGuidance,
   VISUALIZATION_GUIDANCE,
 } from "./agentResponses.js";
+import { RECOMMENDED_OLLAMA_MODEL, validateLocalModelName } from "./localModelSettings.js";
 import { getConfirmationCopy, requiresConfirmation } from "./safetyGuards.js";
 
 function confirmation(actionType, details = {}) {
@@ -53,28 +54,19 @@ function findBatchByNumber(state, batchNumber) {
     ?? null;
 }
 
-function localModelTaskPlan(state, task, intentText, requestedProvider = null) {
+function localModelTaskPlan(state, task, intentText) {
   const model = state.localModel;
-  if (requestedProvider && model?.config?.provider !== requestedProvider) {
-    return {
-      kind: "configure_local_model",
-      patch: { provider: requestedProvider },
-      message: "Provider set to llama.cpp local server at http://localhost:8080. Enter the served model name and test the connection, then repeat the request.",
-    };
-  }
-  if (!model || model.config?.provider === "none") {
-    return { kind: "respond", message: "Local model assist is disabled. Select Ollama or llama.cpp, start the local runtime, then test connection." };
+  if (!model || model.config?.enabled === false) {
+    return { kind: "respond", message: `Local assistant is disconnected. Deterministic controls remain available; start Ollama with ${RECOMMENDED_OLLAMA_MODEL} and click Connect when you want model help.` };
   }
   if (!model.config?.model?.trim()) {
     return {
       kind: "respond",
-      message: model.config.provider === "llama-cpp"
-        ? "Please enter the local model name served by llama.cpp before generating parser code."
-        : "Enter or select a local model name before requesting model assistance.",
+      message: `The configured Ollama model name is missing. This release expects ${RECOMMENDED_OLLAMA_MODEL}; reconnect after restoring settings.`,
     };
   }
   if (model.status !== "connected") {
-    return { kind: "respond", message: "Test the local model connection successfully before requesting model assistance." };
+    return { kind: "respond", message: `Connect the local assistant first. I will try direct Ollama and the local bridge automatically, then verify ${model.config.model || RECOMMENDED_OLLAMA_MODEL} with a structured generation check.` };
   }
   if (!state.activeBatch) {
     return { kind: "respond", message: "Upload an active file batch first. Only that batch's limited previews will be sent to the local model." };
@@ -92,26 +84,31 @@ function localModelTaskPlan(state, task, intentText, requestedProvider = null) {
 }
 
 export function planAgentAction(classification, state) {
-  const { intent, route, exportPreview, value, useCurrentRoute, modelName, normalized, provider, batchNumber } = classification;
+  const { intent, route, exportPreview, value, useCurrentRoute, modelName, normalized, batchNumber } = classification;
 
   switch (intent) {
     case "ambiguous_clear":
       return { kind: "respond", message: "What should I clear: the current graph, the active upload batch, the previous batch, all upload batches, or only this chat?" };
     case "ambiguous_action":
       return { kind: "respond", message: "What should I run or apply: parse the active batch, run Custom Parser, or apply the validated parser result?" };
+    case "pending_cancel":
+      return { kind: "pending_cancel", message: "Pending action cancelled. No changes were made." };
+    case "pending_confirm":
+      return { kind: "pending_confirm", message: "Confirming the pending action." };
+    case "runtime_stop":
+      return { kind: "runtime_stop", message: "Stop requested for active model/runtime work." };
     case "activate_batch_number":
     case "generate_parser_for_batch": {
       const batch = findBatchByNumber(state, batchNumber);
       if (!batch) return { kind: "respond", message: `Batch ${batchNumber} does not exist. Upload or duplicate a batch first.` };
       if (batch.id === state.activeBatchId) {
         return intent === "generate_parser_for_batch"
-          ? localModelTaskPlan(state, "generate_custom_parser", normalized)
+          ? { kind: "generate_parser_from_mapping" }
           : { kind: "respond", message: `${batch.label} is already active.` };
       }
       return {
-        kind: "activate_batch",
+        kind: intent === "generate_parser_for_batch" ? "activate_batch_then_generate_parser" : "activate_batch",
         batchId: batch.id,
-        generateAfter: intent === "generate_parser_for_batch",
         message: `Active batch changed to ${batch.label}: ${batch.fileNames.join(", ")}.`,
       };
     }
@@ -121,11 +118,11 @@ export function planAgentAction(classification, state) {
         : { kind: "respond", message: "No batch is active. Upload files or activate an existing batch first." };
 
     case "generate_mapping_spec":
-      return state.localModel?.config?.provider === "none"
-        ? { kind: "generate_deterministic_mapping", message: "I created a deterministic draft mapping first. Provider=None, so no model refinement will be attempted." }
-        : localModelTaskPlan(state, "generate_mapping_spec", normalized, provider);
+      return state.localModel?.config?.enabled === false
+        ? { kind: "generate_deterministic_mapping", message: "I created a deterministic draft mapping. The local assistant is disconnected, so no model refinement will be attempted." }
+        : localModelTaskPlan(state, "generate_mapping_spec", normalized);
     case "repair_mapping_spec":
-      return localModelTaskPlan(state, "repair_mapping_spec", normalized, provider);
+      return localModelTaskPlan(state, "repair_mapping_spec", normalized);
     case "generate_deterministic_mapping":
       return state.activeBatch
         ? { kind: "generate_deterministic_mapping", message: "Building, auto-repairing, and validating a deterministic draft mapping." }
@@ -184,47 +181,61 @@ export function planAgentAction(classification, state) {
         : { kind: "respond", message: "Upload an active file batch first. Then I can infer a mapping locally without a model." };
 
     case "local_model_enable":
-      return state.localModel?.config?.provider !== "none"
-        ? { kind: "respond", message: `Local Model Assist is already configured for ${state.localModel.config.provider}. Test the connection when the local runtime is ready.` }
-        : { kind: "configure_local_model", patch: { provider: "ollama" }, message: "Local Model Assist enabled with Ollama defaults. The recommended starter model is qwen2.5-coder:1.5b. Start Ollama, pull the model, then test the local connection." };
-    case "local_model_use_llamacpp":
-      return { kind: "configure_local_model", patch: { provider: "llama-cpp" }, message: "Provider set to llama.cpp local server. Base URL is http://localhost:8080. Enter the served model name, then test the connection." };
+      return { kind: "configure_local_model", patch: { enabled: true }, message: `Local assistant enabled for Ollama with ${RECOMMENDED_OLLAMA_MODEL}. Start Ollama, then click Connect or ask me to reconnect.` };
+    case "local_model_connect":
+      return { kind: "test_local_model" };
+    case "local_model_reconnect_bridge":
+      return { kind: "test_local_model", configOverride: { preferTransport: "bridge" } };
     case "local_model_disable":
-      return { kind: "configure_local_model", patch: { provider: "none" }, message: "Local Model Assist disabled. The deterministic route agent remains fully available." };
+      return { kind: "configure_local_model", patch: { enabled: false, activeTransport: null, activeBaseUrl: "" }, message: "Local assistant disconnected. Deterministic dashboard controls remain fully available." };
     case "local_model_status": {
       const local = state.localModel;
-      if (provider === "llama-cpp" && local?.config?.provider !== "llama-cpp") {
-        return { kind: "respond", message: `llama.cpp is not currently selected. Active provider: ${local?.config?.provider ?? "none"}; status: ${local?.status ?? "disconnected"}.` };
-      }
-      return { kind: "respond", message: `Local Model Assist: provider ${local?.config?.provider ?? "none"}, status ${local?.status ?? "disconnected"}, model ${local?.config?.model || "not selected"}. ${local?.message ?? ""}` };
+      const transport = local?.config?.activeTransport === "bridge"
+        ? "Local Bridge"
+        : local?.config?.activeTransport === "direct"
+          ? "Direct Ollama"
+          : "Automatic";
+      return { kind: "respond", message: `Local assistant: runtime Ollama, model ${local?.config?.model || RECOMMENDED_OLLAMA_MODEL}, status ${local?.status ?? "disconnected"}, connection ${transport}. ${local?.message ?? ""}` };
     }
     case "local_model_test":
-      if (provider === "llama-cpp") return { kind: "test_local_model", configOverride: { provider: "llama-cpp" } };
-      return state.localModel?.config?.provider === "none"
-        ? { kind: "respond", message: "Local model assist is disabled. Select Ollama or llama.cpp, start the local runtime, then test connection." }
+      return state.localModel?.config?.enabled === false
+        ? { kind: "respond", message: `Local assistant is disconnected. Ask me to connect it after starting Ollama with ${RECOMMENDED_OLLAMA_MODEL}.` }
         : { kind: "test_local_model" };
     case "local_model_list":
-      if (provider === "llama-cpp") return { kind: "list_local_models", configOverride: { provider: "llama-cpp" } };
-      return state.localModel?.config?.provider === "none"
-        ? { kind: "respond", message: "Choose a local model provider before listing models." }
-        : { kind: "list_local_models" };
-    case "local_model_select":
-      return modelName
-        ? { kind: "set_local_model_name", modelName, message: `Selected local model “${modelName}”. Test the connection before generating.` }
-        : { kind: "respond", message: "Name the local model to use, for example: “Use model qwen2.5-coder”." };
+      return { kind: "list_local_models" };
+    case "local_runtime_diagnostics":
+      return { kind: "run_runtime_diagnostics", mode: "current" };
+    case "local_runtime_test_direct_ollama":
+      return { kind: "run_runtime_diagnostics", mode: "direct-ollama" };
+    case "local_runtime_test_bridge":
+      return { kind: "run_runtime_diagnostics", mode: "bridge" };
+    case "local_runtime_test_generation":
+      return state.localModel?.config?.enabled === false
+        ? { kind: "respond", message: `Local assistant is disconnected. Start Ollama with ${RECOMMENDED_OLLAMA_MODEL}, then reconnect before testing generation.` }
+        : { kind: "run_runtime_diagnostics", mode: "generation" };
+    case "local_runtime_setup_help":
+      return { kind: "show_runtime_setup_help" };
+    case "local_model_select": {
+      if (!modelName) return { kind: "respond", message: `Name the Ollama model to use. For example: Use model ${RECOMMENDED_OLLAMA_MODEL}.` };
+      const validation = validateLocalModelName(modelName);
+      return validation.ok
+        ? {
+          kind: "set_local_model_name",
+          modelName: validation.model,
+          message: `Configured the local assistant to use ${validation.model}. Reconnect or run a connection test to verify that Ollama has this model installed.`,
+        }
+        : { kind: "respond", message: validation.error };
+    }
     case "local_model_generate_parser":
-      if (provider && state.localModel?.config?.provider !== provider) {
-        return localModelTaskPlan(state, "generate_mapping_spec", normalized, provider);
-      }
       return ["valid", "valid_with_warnings", "repaired", "repaired_with_warnings"].includes(state.activeBatch?.mappingSpecStatus) && state.activeBatch?.mappingSpec
         ? { kind: "generate_parser_from_mapping" }
-        : state.localModel?.config?.provider === "none"
+        : state.localModel?.config?.enabled === false
           ? { kind: "generate_deterministic_mapping", message: "The local model is unavailable, so I created a deterministic draft mapping first." }
-          : localModelTaskPlan(state, "generate_mapping_spec", normalized, provider);
+          : localModelTaskPlan(state, "generate_mapping_spec", normalized);
     case "local_model_analyze_roles":
-      return localModelTaskPlan(state, "analyze_file_roles", normalized, provider);
+      return localModelTaskPlan(state, "analyze_file_roles", normalized);
     case "local_model_repair_parser":
-      return localModelTaskPlan(state, "repair_custom_parser", normalized, provider);
+      return localModelTaskPlan(state, "repair_custom_parser", normalized);
     case "local_model_explain_strategy":
       return localModelTaskPlan(state, "explain_parser_strategy", normalized);
 
@@ -273,6 +284,34 @@ export function planAgentAction(classification, state) {
     case "compare_formats":
       return { kind: "respond", message: "Choose the format that matches the data you actually have: H2V lists vertices by hyperedge, V2H lists hyperedges by vertex, incidence stores one membership per row, CSR/CSC are compact sparse encodings, and JSON is the most explicit interchange format. Tell me the filenames or columns and I can narrow that choice deterministically." };
 
+    case "batch_updates_placeholder":
+      return {
+        kind: "respond",
+        message: "Batch Updates conversational support is reserved for a future integration. The existing Batch Updates interface remains available for manual use.",
+      };
+
+    case "freeform_placeholder":
+      return {
+        kind: "respond",
+        message: "Conversational Freeform/NLP conversion is reserved for a future integration. The existing manual Freeform route remains available.",
+      };
+
+    case "external_ai_prompt":
+      if (/\b(export|convert|download|save|output|make)\b.*\bedge list\b/.test(normalized)
+        && !/\b(incidence|bipartite|clique|pairwise|graph edge list|size[- ]?two)\b/.test(normalized)) {
+        return {
+          kind: "respond",
+          message: "For the external prompt, should the model produce incidence memberships, a vertex-hyperedge bipartite edge list, or a clique/pairwise vertex projection?",
+        };
+      }
+      return {
+        kind: "copy_ai_prompt",
+        targetExportId: exportPreview?.id ?? "canonical",
+        message: exportPreview
+          ? `Prepared an external AI prompt for ${exportPreview.label}. Nothing was sent to an external service.`
+          : "Prepared the default canonical-JSON external AI prompt. Nothing was sent to an external service.",
+      };
+
     case "auto_detect_uploaded_files":
       return state.agentFileCount
         ? { kind: "auto_detect_uploaded_files" }
@@ -286,16 +325,42 @@ export function planAgentAction(classification, state) {
       if (state.activeBatch?.batchUpdate) {
         return { kind: "respond", message: "This looks like update operations. Is it a Batch Updates file for an existing graph, or a new graph dataset?" };
       }
-      if (needsBatchMode(state)) return { kind: "respond", message: batchModeQuestion(state) };
+      if (needsBatchMode(state)) {
+        return {
+          kind: "respond",
+          message: batchModeQuestion(state),
+          continuation: {
+            originalQuery: normalized,
+            requestedExportId: exportPreview?.id ?? null,
+          },
+        };
+      }
       if (state.activeBatch?.parseMode === "separate") {
         return { kind: "respond", message: "These files are marked as separate datasets. Select one file or change the batch to “parse together” before building the dashboard's single active graph." };
       }
       const formatId = useCurrentRoute ? state.fmt : state.agentDetection?.formatId;
-      if (!formatId) return { kind: "respond", message: "I could not confidently match this upload to a built-in route. Use Custom Parser after choosing whether the files belong together." };
-      if (formatId === "custom") return { kind: "respond", message: "These files need Custom Parser. Generate parser guidance, review the local code, then run it with confirmation." };
+      if (!formatId) {
+        return {
+          kind: "auto_detect_uploaded_files",
+          continuation: {
+            originalQuery: normalized,
+            requestedExportId: exportPreview?.id ?? null,
+          },
+        };
+      }
+      if (formatId === "custom") {
+        return {
+          kind: "use_uploaded_files_with_custom_parser",
+          requestedExportId: exportPreview?.id ?? null,
+          originalQuery: normalized,
+          message: exportPreview
+            ? `These files need Custom Parser before ${exportPreview.label} can be prepared. I will keep that requested export target pending for this active batch.`
+            : "These files need Custom Parser. Generate parser guidance, review the local code, then run it with confirmation.",
+        };
+      }
       return state.hasGraph
-        ? confirmation("parse_uploaded_files", { formatId })
-        : { kind: "parse_uploaded_files", formatId };
+        ? confirmation("parse_uploaded_files", { formatId, requestedExportId: exportPreview?.id ?? null })
+        : { kind: "parse_uploaded_files", formatId, requestedExportId: exportPreview?.id ?? null };
     }
 
     case "explain_uploaded_files": {
@@ -326,6 +391,12 @@ export function planAgentAction(classification, state) {
     case "switch_tab": {
       if (!route) return { kind: "respond", message: UNKNOWN_RESPONSE };
       if (route.formatId) {
+        if (route.formatId === "batch") {
+          return { kind: "respond", message: "Batch Updates conversational support is reserved for a future integration. The existing Batch Updates interface remains available for manual use." };
+        }
+        if (route.formatId === "freeform") {
+          return { kind: "respond", message: "Conversational Freeform/NLP conversion is reserved for a future integration. The existing manual Freeform route remains available." };
+        }
         if (state.agentFileCount && route.formatId === "custom" && needsBatchMode(state)) {
           return { kind: "respond", message: batchModeQuestion(state) };
         }
@@ -383,6 +454,18 @@ export function planAgentAction(classification, state) {
       return state.activeSection !== "export"
         ? { kind: "switch_section", sectionId: "export", message: EXPORT_GUIDANCE }
         : { kind: "respond", message: EXPORT_GUIDANCE };
+    case "show_mappings":
+      return state.hasGraph
+        ? { kind: "switch_section", sectionId: "mappings", message: "Mappings opened. H2V, V2H, H2H, and V2V views are available for the current graph." }
+        : { kind: "respond", message: "No graph is loaded yet. Convert an input first, then I can open Mappings." };
+    case "show_exports":
+      return state.hasGraph
+        ? { kind: "switch_section", sectionId: "export", message: EXPORT_GUIDANCE }
+        : { kind: "respond", message: "No graph is loaded yet. Load and convert a graph before opening export options." };
+    case "show_graph_preview":
+      return state.hasGraph
+        ? { kind: "scroll_visualization", message: VISUALIZATION_GUIDANCE }
+        : { kind: "respond", message: "No graph preview is available yet. Convert an input first." };
     case "select_export_preview":
       if (!state.hasGraph) return { kind: "respond", message: "No graph is loaded yet. Load and convert a graph before selecting an export preview." };
       if (!exportPreview) return { kind: "respond", message: EXPORT_GUIDANCE };
@@ -396,9 +479,16 @@ export function planAgentAction(classification, state) {
         : { kind: "respond", message: graphStatsResponse(state) };
     case "clear_graph_request":
       return state.hasGraph ? confirmation("clear_graph") : { kind: "respond", message: "No graph is currently loaded, so there is nothing to clear." };
+    case "ambiguous_edge_list_export":
+      return {
+        kind: "respond",
+        message: "Hypergraph edge-list export is ambiguous. Do you want incidence CSV, bipartite CSV, or clique/pairwise CSV?",
+      };
     case "help":
       return { kind: "respond", message: HELP_RESPONSE };
     default:
       return { kind: "respond", message: UNKNOWN_RESPONSE };
   }
 }
+
+

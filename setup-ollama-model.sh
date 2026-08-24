@@ -3,7 +3,7 @@
 set -u
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-MODEL_NAME="${MODEL_NAME:-qwen2.5-coder:1.5b}"
+MODEL_NAME="${MODEL_NAME:-qwen3:8b}"
 
 echo "Checking Ollama..."
 if ! command -v ollama >/dev/null 2>&1; then
@@ -26,6 +26,6 @@ fi
 
 echo
 echo "Done. In the dashboard use:"
-echo "Provider: Ollama"
-echo "Base URL: http://localhost:11434"
 echo "Model: ${MODEL_NAME}"
+echo "Runtime: Ollama"
+echo "Connection: click Connect; the app tries direct Ollama and the local bridge automatically."

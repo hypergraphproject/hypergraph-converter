@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ALGORITHM_REGISTRY, getAlgorithm } from "../algorithms/registry.js";
 import { getAllVertices } from "../algorithms/graphModel.js";
+import { PALETTE } from "../theme.js";
 
 const ANIMATION_STEP_MS = 500;
 
 /**
  * Runs the selected algorithm against `hyperedges` and exposes:
- *  - controls for the AlgorithmsPanel (select algorithm, pick start vertex, run, animate)
+ *  - controls for the AlgorithmsPanel (select algorithm, pick start/target
+ *    vertex, run, animate)
  *  - `highlight` / `componentColors`, ready to hand straight to <Viz>
  *
  * @param {Array} hyperedges
@@ -14,6 +16,7 @@ const ANIMATION_STEP_MS = 500;
 export function useAlgorithms(hyperedges) {
   const [algorithmId, setAlgorithmId] = useState(ALGORITHM_REGISTRY[0].id);
   const [requestedStartVertex, setRequestedStartVertex] = useState(null);
+  const [requestedTargetVertex, setRequestedTargetVertex] = useState(null);
   const [runToken, setRunToken] = useState(0);
   const [stepIndex, setStepIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -22,13 +25,21 @@ export function useAlgorithms(hyperedges) {
   const vertices = useMemo(() => getAllVertices(hyperedges ?? []), [hyperedges]);
   const algorithm = getAlgorithm(algorithmId);
 
-  // The effective start vertex is derived at render time instead of synced
-  // via an effect: if the user's choice is no longer in the graph, fall
-  // back to the first available vertex. No setState-in-effect needed.
+  // The effective start/target vertex is derived at render time instead of
+  // synced via an effect: if the user's choice is no longer in the graph,
+  // fall back to a sensible default. No setState-in-effect needed.
   const startVertex = useMemo(() => {
     if (requestedStartVertex != null && vertices.includes(String(requestedStartVertex))) return requestedStartVertex;
     return vertices[0] ?? null;
   }, [requestedStartVertex, vertices]);
+
+  const targetVertex = useMemo(() => {
+    if (!algorithm?.needsTargetVertex) return null;
+    if (requestedTargetVertex != null && vertices.includes(String(requestedTargetVertex))) return requestedTargetVertex;
+    // Default to a different vertex than the start when possible, so a
+    // fresh Dijkstra run has a non-trivial target selected out of the box.
+    return vertices.find(v => v !== startVertex) ?? vertices[0] ?? null;
+  }, [algorithm, requestedTargetVertex, vertices, startVertex]);
 
   const stopAnimation = useCallback(() => {
     setIsPlaying(false);
@@ -49,18 +60,19 @@ export function useAlgorithms(hyperedges) {
   }, [stopAnimation]);
 
   // The result recomputes automatically whenever the graph, algorithm, or
-  // start vertex changes — as long as the user has run at least once
-  // (runToken > 0). This keeps results fresh without an effect.
+  // start/target vertex changes — as long as the user has run at least
+  // once (runToken > 0). This keeps results fresh without an effect.
   const { result, error } = useMemo(() => {
     if (runToken === 0) return { result: null, error: "" };
     if (!hyperedges?.length) return { result: null, error: "" };
     if (algorithm?.needsStartVertex && startVertex == null) return { result: null, error: "Pick a start vertex first." };
+    if (algorithm?.needsTargetVertex && targetVertex == null) return { result: null, error: "Pick a target vertex first." };
     try {
-      return { result: algorithm.run(hyperedges, { startVertex }), error: "" };
+      return { result: algorithm.run(hyperedges, { startVertex, targetVertex }), error: "" };
     } catch (e) {
       return { result: null, error: e.message || "Algorithm failed to run." };
     }
-  }, [runToken, hyperedges, algorithm, startVertex]);
+  }, [runToken, hyperedges, algorithm, startVertex, targetVertex]);
 
   const totalSteps = result?.steps?.length ?? 0;
 
@@ -103,12 +115,22 @@ export function useAlgorithms(hyperedges) {
   }, [result, algorithm, stepIndex, totalSteps]);
 
   const componentColors = useMemo(() => {
-    if (!result || algorithmId !== "connected_components") return null;
-    const map = new Map();
-    for (const [vertex, componentId] of result.vertexToComponent ?? []) {
-      map.set(vertex, result.components[componentId]?.color);
+    if (!result) return null;
+    if (algorithmId === "connected_components") {
+      const map = new Map();
+      for (const [vertex, componentId] of result.vertexToComponent ?? []) {
+        map.set(vertex, result.components[componentId]?.color);
+      }
+      return map;
     }
-    return map;
+    if (algorithmId === "k_core") {
+      const map = new Map();
+      for (const [vertex, k] of result.coreness ?? []) {
+        map.set(vertex, PALETTE[Math.min(k, PALETTE.length - 1)]);
+      }
+      return map;
+    }
+    return null;
   }, [result, algorithmId]);
 
   return {
@@ -119,6 +141,8 @@ export function useAlgorithms(hyperedges) {
     vertices,
     startVertex,
     setStartVertex: setRequestedStartVertex,
+    targetVertex,
+    setTargetVertex: setRequestedTargetVertex,
     run,
     result,
     error,

@@ -3,8 +3,10 @@ setlocal EnableExtensions EnableDelayedExpansion
 title Hypergraph Converter Studio - Ollama Quick Start
 cd /d "%~dp0"
 
-rem Change this value to use another local/open-weight model.
-set "MODEL_NAME=qwen2.5-coder:1.5b"
+rem Set MODEL_NAME before running to use another global local/open-weight model.
+if not defined MODEL_NAME set "MODEL_NAME=qwen3:8b"
+set "BRIDGE_HEALTH_URL=http://127.0.0.1:8787/health"
+set "BRIDGE_OLLAMA_URL=http://127.0.0.1:8787/ollama"
 
 echo Checking Ollama...
 where ollama >nul 2>nul
@@ -58,6 +60,33 @@ if errorlevel 1 (
   exit /b 1
 )
 
+where node >nul 2>nul
+if errorlevel 1 (
+  echo Node.js was not found. Install Node.js, then try again.
+  pause
+  exit /b 1
+)
+
+echo Checking the local runtime bridge...
+call :CheckBridge
+if "!BRIDGE_READY!"=="1" (
+  echo Local runtime bridge is already responding at %BRIDGE_HEALTH_URL%.
+) else (
+  echo Starting the local runtime bridge in a minimized window...
+  start "Hypergraph Runtime Bridge" /min "%~dp0run-local-runtime-bridge.bat"
+  for /L %%I in (1,1,10) do (
+    ping 127.0.0.1 -n 2 >nul
+    call :CheckBridge
+    if "!BRIDGE_READY!"=="1" goto BridgeReady
+  )
+  echo Warning: the bridge did not become reachable at %BRIDGE_HEALTH_URL%.
+  echo Direct Ollama is still available at http://localhost:11434. Start run-local-runtime-bridge.bat manually if GitHub Pages bridge mode is needed.
+  goto BridgeDone
+)
+:BridgeReady
+if "!BRIDGE_READY!"=="1" echo Local runtime bridge is responding at %BRIDGE_HEALTH_URL%.
+:BridgeDone
+
 if not exist node_modules (
   echo Installing dashboard dependencies...
   npm install
@@ -71,9 +100,17 @@ if not exist node_modules (
 echo.
 echo Dashboard URL: http://localhost:5173
 echo Ollama URL: http://localhost:11434
-echo Provider: Ollama
+echo Bridge URL: %BRIDGE_OLLAMA_URL%
+echo Runtime: Ollama
 echo Model: %MODEL_NAME%
 echo.
 npm run dev -- --host 0.0.0.0
 pause
 endlocal
+exit /b 0
+
+:CheckBridge
+set "BRIDGE_READY=0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $r = Invoke-WebRequest -UseBasicParsing '%BRIDGE_HEALTH_URL%' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } exit 1 } catch { exit 1 }" >nul 2>nul
+if not errorlevel 1 set "BRIDGE_READY=1"
+exit /b 0

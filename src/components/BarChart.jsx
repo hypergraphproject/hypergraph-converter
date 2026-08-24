@@ -1,8 +1,10 @@
 import { T } from "../theme.js";
+import { arrayMinMax } from "../utils/numeric.js";
 
 export default function BarChart({ data, color, label }) {
   if (!data?.length) return null;
-  const mn = Math.min(...data), mx = Math.max(...data), bins = Math.min(20, mx - mn + 1);
+  const [mn, mx] = arrayMinMax(data);
+  const bins = Math.min(20, mx - mn + 1);
   const bw = Math.ceil((mx - mn + 1) / bins), buckets = Array(bins).fill(0);
   data.forEach(v => { const i = Math.min(Math.floor((v - mn) / bw), bins - 1); buckets[i]++; });
   const maxV = Math.max(...buckets);
